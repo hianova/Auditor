@@ -1376,6 +1376,117 @@ bool aud_exec_readonly(const char *const argv[], AudStr *out_stdout, int *out_co
     return aud_exec(argv, NULL, out_stdout, NULL, out_code);
 }
 
+bool aud_exec_readonly_stdin(const char *const argv[], const void *stdin_data, size_t stdin_len,
+                             AudStr *out_stdout, int *out_code) {
+    if (!argv || !argv[0]) return false;
+    if (!stdin_data || stdin_len == 0) {
+        return aud_exec(argv, NULL, out_stdout, NULL, out_code);
+    }
+
+    int in_p[2] = {-1, -1}, out_p[2] = {-1, -1}, err_p[2] = {-1, -1};
+    if (pipe(in_p) != 0 || pipe(out_p) != 0 || pipe(err_p) != 0) {
+        if (in_p[0] >= 0) { close(in_p[0]); close(in_p[1]); }
+        if (out_p[0] >= 0) { close(out_p[0]); close(out_p[1]); }
+        if (err_p[0] >= 0) { close(err_p[0]); close(err_p[1]); }
+        return false;
+    }
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, in_p[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, out_p[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, err_p[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&fa, in_p[0]);
+    posix_spawn_file_actions_addclose(&fa, in_p[1]);
+    posix_spawn_file_actions_addclose(&fa, out_p[0]);
+    posix_spawn_file_actions_addclose(&fa, out_p[1]);
+    posix_spawn_file_actions_addclose(&fa, err_p[0]);
+    posix_spawn_file_actions_addclose(&fa, err_p[1]);
+
+    pid_t pid = 0;
+    int rc = posix_spawnp(&pid, argv[0], &fa, NULL, (char *const *)argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(in_p[0]);
+    close(out_p[1]);
+    close(err_p[1]);
+
+    if (rc != 0) {
+        close(in_p[1]);
+        close(out_p[0]);
+        close(err_p[0]);
+        return false;
+    }
+
+    int inflags = fcntl(in_p[1], F_GETFL, 0);
+    if (inflags >= 0) (void)fcntl(in_p[1], F_SETFL, inflags | O_NONBLOCK);
+#ifdef F_SETNOSIGPIPE
+    (void)fcntl(in_p[1], F_SETNOSIGPIPE, 1);
+#endif
+
+    const uint8_t *src = (const uint8_t *)stdin_data;
+    size_t written = 0;
+    struct pollfd pfds[3] = {
+        { .fd = out_p[0], .events = POLLIN },
+        { .fd = err_p[0], .events = POLLIN },
+        { .fd = in_p[1],  .events = POLLOUT },
+    };
+    int open_cnt = 3;
+    char buf[8192];
+    while (open_cnt > 0) {
+        int pr = poll(pfds, 3, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pfds[2].fd >= 0 && (pfds[2].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            if (pfds[2].revents & (POLLERR | POLLHUP)) {
+                close(pfds[2].fd);
+                pfds[2].fd = -1;
+                open_cnt--;
+            } else {
+                size_t rem = stdin_len - written;
+                size_t chunk = (rem > 16384u) ? 16384u : rem;
+                ssize_t w = write(pfds[2].fd, src + written, chunk);
+                if (w > 0) {
+                    written += (size_t)w;
+                    if (written >= stdin_len) {
+                        close(pfds[2].fd);
+                        pfds[2].fd = -1;
+                        open_cnt--;
+                    }
+                } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    close(pfds[2].fd);
+                    pfds[2].fd = -1;
+                    open_cnt--;
+                }
+            }
+        }
+        for (int i = 0; i < 2; i++) {
+            if (pfds[i].fd < 0) continue;
+            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                ssize_t n = read(pfds[i].fd, buf, sizeof(buf));
+                if (n > 0) {
+                    if (i == 0 && out_stdout) aud_sb_putsn(out_stdout, buf, (size_t)n);
+                } else if (n == 0 || (n < 0 && errno != EINTR)) {
+                    close(pfds[i].fd);
+                    pfds[i].fd = -1;
+                    open_cnt--;
+                }
+            }
+        }
+    }
+    if (pfds[0].fd >= 0) close(pfds[0].fd);
+    if (pfds[1].fd >= 0) close(pfds[1].fd);
+    if (pfds[2].fd >= 0) close(pfds[2].fd);
+
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (out_code) {
+        *out_code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    }
+    return true;
+}
+
 /* ---- Recursive directory walker ---- */
 static bool in_skip_list(const char *name, const char *const *skip_dirs) {
     if (!skip_dirs) return false;

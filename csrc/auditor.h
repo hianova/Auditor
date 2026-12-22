@@ -187,6 +187,8 @@ char *aud_norm_rel(const char *rel);
 
 bool aud_exec(const char *const argv[], const char *cwd, AudStr *out_stdout, AudStr *out_stderr, int *out_code);
 bool aud_exec_readonly(const char *const argv[], AudStr *out_stdout, int *out_code);
+bool aud_exec_readonly_stdin(const char *const argv[], const void *stdin_data, size_t stdin_len,
+                             AudStr *out_stdout, int *out_code);
 
 typedef void (*AudWalkCb)(const char *full_path, const char *rel_path, bool is_dir, void *ctx);
 void aud_walk_dir(const char *root, const char *const *skip_dirs, size_t max_depth, AudWalkCb cb, void *ctx);

@@ -585,6 +585,143 @@ static void test_mdl(const char *tmp) {
     printf("  [PASS] mdl\n");
 }
 
+static void run_git(const char *repo, const char *const args[]) {
+    AudStr out, err;
+    aud_sb_init(&out); aud_sb_init(&err);
+    int rc = -1;
+    assert(aud_exec(args, repo, &out, &err, &rc) && rc == 0);
+    aud_sb_free(&out); aud_sb_free(&err);
+}
+
+static void test_mdl_history(const char *tmp) {
+    char *repo = aud_path_join(tmp, "mdl_hist_repo");
+    assert(aud_mkdir_p(repo));
+
+    const char *init_a[] = {"git", "init", "-b", "main", NULL};
+    const char *cfg_n[]  = {"git", "config", "user.name", "Test", NULL};
+    const char *cfg_e[]  = {"git", "config", "user.email", "test@example.com", NULL};
+    const char *add_a[]  = {"git", "add", ".", NULL};
+    const char *c1[]     = {"git", "commit", "-m", "initial core and legacy", NULL};
+    const char *c2[]     = {"git", "commit", "-m", "cosmetic rename and comments", NULL};
+    const char *c3[]     = {"git", "commit", "-m", "structural logic update", NULL};
+    const char *c4[]     = {"git", "commit", "-m", "remove legacy math", NULL};
+
+    run_git(repo, init_a);
+    run_git(repo, cfg_n);
+    run_git(repo, cfg_e);
+
+    const char *core_v1 =
+        "int compute_sum(int *arr, int count, int bias) {\n"
+        "    int total = bias;\n"
+        "    for (int i = 0; i < count; i++) {\n"
+        "        int item = arr[i];\n"
+        "        if (item > 0) { total += item * 2; }\n"
+        "        else { total -= item; }\n"
+        "    }\n"
+        "    return total;\n"
+        "}\n";
+    const char *core_v2_cosmetic =
+        "/* Renamed local identifiers and added verbose documentation comment block */\n"
+        "int compute_sum(int *values, int length, int offset) {\n"
+        "    /* Initialize running accumulator */\n"
+        "    int accum = offset;\n"
+        "    for (int idx = 0; idx < length; idx++) {\n"
+        "        int elem = values[idx];\n"
+        "        if (elem > 0) { accum += elem * 2; }\n"
+        "        else { accum -= elem; }\n"
+        "    }\n"
+        "    return accum;\n"
+        "}\n";
+    const char *core_v3_struct =
+        "/* Renamed local identifiers and added verbose documentation comment block */\n"
+        "int compute_sum(int *values, int length, int offset) {\n"
+        "    int accum = offset;\n"
+        "    int peaks = 0;\n"
+        "    for (int idx = 0; idx < length; idx++) {\n"
+        "        int elem = values[idx];\n"
+        "        if (elem > 128) { peaks += 1; accum ^= (elem << 3) - 17; }\n"
+        "        else if (elem > 0) { accum += elem * 5 + peaks; }\n"
+        "        else if (elem < -64) { accum = (accum >> 1) - elem * 7; }\n"
+        "        else { accum -= elem; }\n"
+        "    }\n"
+        "    if (peaks > 4) { accum = accum * 13 + 97; }\n"
+        "    return (accum & 0x7fffffff) ^ (peaks << 9);\n"
+        "}\n";
+    const char *legacy_math =
+        "#include <stdint.h>\n"
+        "typedef struct { uint64_t hi; uint64_t lo; } U128Pair;\n"
+        "_Static_assert(sizeof(U128Pair) == 16, \"u128 layout\");\n"
+        "static inline uint64_t rotl64_exact(uint64_t x, int r) {\n"
+        "    return (x << (r & 63)) | (x >> ((64 - r) & 63));\n"
+        "}\n"
+        "static inline U128Pair mix_pair(U128Pair p, uint64_t k) {\n"
+        "    U128Pair out = { rotl64_exact(p.hi ^ k, 17), rotl64_exact(p.lo + k, 41) };\n"
+        "    return out;\n"
+        "}\n";
+
+    must_write(repo, "core.c", core_v1);
+    must_write(repo, "legacy_math.c", legacy_math);
+    run_git(repo, add_a);
+    run_git(repo, c1);
+
+    must_write(repo, "core.c", core_v2_cosmetic);
+    run_git(repo, add_a);
+    run_git(repo, c2);
+
+    must_write(repo, "core.c", core_v3_struct);
+    run_git(repo, add_a);
+    run_git(repo, c3);
+
+    char *leg_p = aud_path_join(repo, "legacy_math.c");
+    assert(unlink(leg_p) == 0);
+    free(leg_p);
+    const char *rm_a[] = {"git", "rm", "legacy_math.c", NULL};
+    (void)rm_a;
+    const char *add_u[] = {"git", "add", "-A", NULL};
+    run_git(repo, add_u);
+    run_git(repo, c4);
+
+    AudMdlHistoryOpts opts = { .repo_path = repo, .max_commits = 20, .top_orphans = 10 };
+    AudJson *res = aud_mdl_history_run(&opts);
+    assert(res != NULL);
+    assert(strcmp(aud_jobj_str(res, "schema", ""), "auditor.mdl_history.v2") == 0);
+
+    AudJson *st = aud_jobj_get(res, "storage");
+    assert(st && aud_jobj_int(st, "dead_blobs", 0) >= 1);
+
+    AudJson *ce = aud_jobj_get(res, "commit_entropy");
+    assert(ce != NULL);
+    assert(aud_jobj_int(ce, "cosmetic_noise_count", 0) >= 1);
+    assert(aud_jobj_int(ce, "structural_count", 0) >= 1);
+
+    AudJson *rs = aud_jobj_get(res, "regime_switches");
+    assert(rs && rs->kind == AUD_JSON_ARR && rs->u.arr.len >= 1);
+
+    AudJson *mg = aud_jobj_get(res, "multi_revision_joint_mdl");
+    assert(mg && mg->kind == AUD_JSON_ARR && mg->u.arr.len >= 1);
+    AudJson *sav = aud_jobj_get(mg->u.arr.items[0], "joint_savings_bytes");
+    assert(sav && sav->kind == AUD_JSON_DBL && sav->u.dval > 0.0);
+
+    AudJson *bo = aud_jobj_get(res, "buried_orphans");
+    assert(bo && bo->kind == AUD_JSON_ARR && bo->u.arr.len >= 1);
+    bool found_legacy = false;
+    for (size_t i = 0; i < bo->u.arr.len; i++) {
+        AudJson *o = bo->u.arr.items[i];
+        if (strcmp(aud_jobj_str(o, "path", ""), "legacy_math.c") == 0) {
+            AudJson *wi = aud_jobj_get(o, "weighted_invariants");
+            AudJson *nv = aud_jobj_get(o, "novelty_vs_head");
+            assert(wi && wi->kind == AUD_JSON_DBL && wi->u.dval >= 6.0);
+            assert(nv && nv->kind == AUD_JSON_DBL && nv->u.dval > 0.3);
+            found_legacy = true;
+        }
+    }
+    assert(found_legacy);
+
+    aud_jfree(res);
+    free(repo);
+    printf("  [PASS] mdl_history\n");
+}
+
 static void test_scan(const char *tmp) {
     /* Minimal valid WASM (0 imports, 1 empty export): magic+ver + empty export sec(7) count=1 "f" func 0 */
     static const uint8_t WASM_CLEAN[] = {
@@ -760,10 +897,11 @@ int main(void) {
     test_gpu(tmp);
     test_wasm(tmp);
     test_mdl(tmp);
+    test_mdl_history(tmp);
     test_scan(tmp);
     test_cli(tmp);
 
     rm_rf(tmp);
-    printf("AUDITOR_C17_TESTS_PASS (9/9)\n");
+    printf("AUDITOR_C17_TESTS_PASS (10/10)\n");
     return 0;
 }

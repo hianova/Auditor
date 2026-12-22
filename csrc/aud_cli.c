@@ -650,6 +650,93 @@ static char *render_mdl_md(const AudJson *mdl_j) {
     return aud_sb_take(&sb);
 }
 
+static double jnum(const AudJson *obj, const char *key, double def) {
+    AudJson *v = aud_jobj_get(obj, key);
+    if (!v) return def;
+    if (v->kind == AUD_JSON_DBL) return v->u.dval;
+    if (v->kind == AUD_JSON_INT) return (double)v->u.ival;
+    return def;
+}
+
+static char *render_mdl_history_md(const AudJson *hj) {
+    AudStr sb;
+    aud_sb_init(&sb);
+    AudJson *st = aud_jobj_get(hj, "storage");
+    AudJson *ce = aud_jobj_get(hj, "commit_entropy");
+    aud_sb_printf(&sb, "# Auditor Temporal MDL History Report (%s)\n\n",
+                  aud_jobj_str(hj, "repo", ""));
+    aud_sb_printf(&sb, "## 1. Storage Baggage\n"
+                       "- **HEAD Tracked**: `%lld` bytes (`%lld` files)\n"
+                       "- **Git Object Disk**: `%lld` bytes (amp `%.2fx`)\n"
+                       "- **Dead Blobs**: `%lld` / `%lld` (`%.1f%%`, `%lld` bytes)\n\n",
+                  (long long)aud_jobj_int(hj, "head_tracked_bytes", 0),
+                  (long long)(st ? aud_jobj_int(st, "head_files", 0) : 0),
+                  (long long)aud_jobj_int(hj, "git_object_bytes", 0),
+                  jnum(hj, "storage_amplification", 0.0),
+                  (long long)(st ? aud_jobj_int(st, "dead_blobs", 0) : 0),
+                  (long long)(st ? aud_jobj_int(st, "unique_reachable_blobs", 0) : 0),
+                  (st ? jnum(st, "dead_blob_fraction", 0.0) * 100.0 : 0.0),
+                  (long long)(st ? aud_jobj_int(st, "dead_blob_bytes", 0) : 0));
+    if (ce) {
+        aud_sb_printf(&sb, "## 2. Commit Entropy & Regime Switches\n"
+                           "- **Transitions**: `%lld` (`struct=%lld`, `cosmetic=%lld`, `mean_raw_ncd=%.4f`, `mean_alpha_ncd=%.4f`)\n\n",
+                      (long long)aud_jobj_int(ce, "evaluated_transitions", 0),
+                      (long long)aud_jobj_int(ce, "structural_count", 0),
+                      (long long)aud_jobj_int(ce, "cosmetic_noise_count", 0),
+                      jnum(ce, "mean_raw_ncd", 0.0),
+                      jnum(ce, "mean_alpha_ncd", 0.0));
+    }
+    AudJson *rs = aud_jobj_get(hj, "regime_switches");
+    if (rs && rs->kind == AUD_JSON_ARR && rs->u.arr.len > 0) {
+        aud_sb_printf(&sb, "| Commit | Path | raw_ncd | alpha_ncd | alpha_lba | Class |\n"
+                           "| --- | --- | ---: | ---: | ---: | --- |\n");
+        for (size_t i = 0; i < rs->u.arr.len; i++) {
+            AudJson *r = rs->u.arr.items[i];
+            aud_sb_printf(&sb, "| `%s` | `%s` | `%.4f` | `%.4f` | `%.1fB` | `%s` |\n",
+                          aud_jobj_str(r, "commit", ""),
+                          aud_jobj_str(r, "path", ""),
+                          jnum(r, "raw_ncd", 0.0),
+                          jnum(r, "alpha_ncd", 0.0),
+                          jnum(r, "alpha_lba_bytes", 0.0),
+                          aud_jobj_str(r, "class", ""));
+        }
+        aud_sb_printf(&sb, "\n");
+    }
+    AudJson *mg = aud_jobj_get(hj, "multi_revision_joint_mdl");
+    if (mg && mg->kind == AUD_JSON_ARR && mg->u.arr.len > 0) {
+        aud_sb_printf(&sb, "## 3. Cross-Revision Joint Alpha-MDL\n\n"
+                           "| Path | Revs | Indep | Joint | Savings | Redundancy |\n"
+                           "| --- | ---: | ---: | ---: | ---: | ---: |\n");
+        for (size_t i = 0; i < mg->u.arr.len; i++) {
+            AudJson *g = mg->u.arr.items[i];
+            aud_sb_printf(&sb, "| `%s` | `%lld` | `%.1fB` | `%.1fB` | `%+.1fB` | `%.1f%%` |\n",
+                          aud_jobj_str(g, "path", ""),
+                          (long long)aud_jobj_int(g, "revisions", 0),
+                          jnum(g, "sum_indep_bytes", 0.0),
+                          jnum(g, "seq_joint_bytes", 0.0),
+                          jnum(g, "joint_savings_bytes", 0.0),
+                          jnum(g, "redundancy_pct", 0.0));
+        }
+        aud_sb_printf(&sb, "\n");
+    }
+    AudJson *bo = aud_jobj_get(hj, "buried_orphans");
+    if (bo && bo->kind == AUD_JSON_ARR && bo->u.arr.len > 0) {
+        aud_sb_printf(&sb, "## 4. Buried High-Density Orphaned Invariants\n\n"
+                           "| Score | Invs | Novelty | Last Commit | Path |\n"
+                           "| ---: | ---: | ---: | --- | --- |\n");
+        for (size_t i = 0; i < bo->u.arr.len; i++) {
+            AudJson *o = bo->u.arr.items[i];
+            aud_sb_printf(&sb, "| `%.1f` | `%.1f` | `%.3f` | `%s` | `%s` |\n",
+                          jnum(o, "special_density_score", 0.0),
+                          jnum(o, "weighted_invariants", 0.0),
+                          jnum(o, "novelty_vs_head", 0.0),
+                          aud_jobj_str(o, "last_commit", ""),
+                          aud_jobj_str(o, "path", ""));
+        }
+    }
+    return aud_sb_take(&sb);
+}
+
 static int cmd_mdl(int argc, char **argv) {
     bool is_group = false, is_history = false, alpha = false, intra = false, strict = false;
     const char *lang = "raw", *shared_p = NULL, *out_json = NULL, *out_md = NULL, *hist_repo = NULL;
@@ -709,16 +796,62 @@ static int cmd_mdl(int argc, char **argv) {
         AudMdlHistoryOpts opts = { .repo_path = rp, .max_commits = max_commits, .top_orphans = top_orphans };
         AudJson *res = aud_mdl_history_run(&opts);
         if (out_json && *out_json) write_json_out(out_json, res);
-        AudJson *amp = aud_jobj_get(res, "storage_amplification");
-        printf("[AUDITOR-MDL-HISTORY v%s] repo=%s head=%lldB git=%lldB amp=%.2fx commits=%lld (struct=%lld cosmetic=%lld) orphans=%lld\n",
+        if (out_md && *out_md) {
+            char *md = render_mdl_history_md(res);
+            aud_write_file(out_md, md, strlen(md));
+            free(md);
+        }
+        AudJson *st = aud_jobj_get(res, "storage");
+        AudJson *ce = aud_jobj_get(res, "commit_entropy");
+        printf("[AUDITOR-MDL-HISTORY v%s] repo=%s head=%lldB git=%lldB amp=%.2fx dead_blobs=%lld (%.1f%%) commits=%lld (struct=%lld cosmetic=%lld mean_aNCD=%.3f) buried_orphans=%lld\n",
                AUD_VERSION, aud_jobj_str(res, "repo", ""),
                (long long)aud_jobj_int(res, "head_tracked_bytes", 0),
                (long long)aud_jobj_int(res, "git_object_bytes", 0),
-               (amp && amp->kind == AUD_JSON_DBL) ? amp->u.dval : 0.0,
+               jnum(res, "storage_amplification", 0.0),
+               (long long)(st ? aud_jobj_int(st, "dead_blobs", 0) : 0),
+               (st ? jnum(st, "dead_blob_fraction", 0.0) * 100.0 : 0.0),
                (long long)aud_jobj_int(res, "commits_analyzed", 0),
                (long long)aud_jobj_int(res, "structural_commits", 0),
                (long long)aud_jobj_int(res, "cosmetic_commits", 0),
+               (ce ? jnum(ce, "mean_alpha_ncd", 0.0) : 0.0),
                (long long)aud_jobj_int(res, "orphan_count", 0));
+
+        AudJson *rs = aud_jobj_get(res, "regime_switches");
+        if (rs && rs->kind == AUD_JSON_ARR) {
+            size_t lim = (rs->u.arr.len < 3u) ? rs->u.arr.len : 3u;
+            for (size_t i = 0; i < lim; i++) {
+                AudJson *r = rs->u.arr.items[i];
+                printf("  [REGIME-SWITCH] %s %s raw_ncd=%.3f alpha_ncd=%.3f alpha_lba=%.1fB (%s)\n",
+                       aud_jobj_str(r, "commit", ""), aud_jobj_str(r, "path", ""),
+                       jnum(r, "raw_ncd", 0.0), jnum(r, "alpha_ncd", 0.0),
+                       jnum(r, "alpha_lba_bytes", 0.0), aud_jobj_str(r, "class", ""));
+            }
+        }
+        AudJson *mg = aud_jobj_get(res, "multi_revision_joint_mdl");
+        if (mg && mg->kind == AUD_JSON_ARR) {
+            size_t lim = (mg->u.arr.len < 3u) ? mg->u.arr.len : 3u;
+            for (size_t i = 0; i < lim; i++) {
+                AudJson *g = mg->u.arr.items[i];
+                printf("  [REV-MDL-GROUP] %s revs=%lld indep=%.1fB joint=%.1fB savings=%+.1fB (%.1f%%)\n",
+                       aud_jobj_str(g, "path", ""),
+                       (long long)aud_jobj_int(g, "revisions", 0),
+                       jnum(g, "sum_indep_bytes", 0.0), jnum(g, "seq_joint_bytes", 0.0),
+                       jnum(g, "joint_savings_bytes", 0.0), jnum(g, "redundancy_pct", 0.0));
+            }
+        }
+        AudJson *bo = aud_jobj_get(res, "buried_orphans");
+        if (bo && bo->kind == AUD_JSON_ARR) {
+            size_t lim = (bo->u.arr.len < 5u) ? bo->u.arr.len : 5u;
+            for (size_t i = 0; i < lim; i++) {
+                AudJson *o = bo->u.arr.items[i];
+                printf("  [BURIED-ORPHAN] score=%.1f invs=%.1f novelty=%.3f %s %s\n",
+                       jnum(o, "special_density_score", 0.0),
+                       jnum(o, "weighted_invariants", 0.0),
+                       jnum(o, "novelty_vs_head", 0.0),
+                       aud_jobj_str(o, "last_commit", ""),
+                       aud_jobj_str(o, "path", ""));
+            }
+        }
         aud_jfree(res);
         aud_sv_free(&inputs);
         return 0;
