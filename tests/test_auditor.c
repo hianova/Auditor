@@ -1,0 +1,769 @@
+#include "auditor.h"
+
+#include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void rm_rf(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+                char *sub = aud_path_join(path, ent->d_name);
+                rm_rf(sub);
+                free(sub);
+            }
+            closedir(d);
+        }
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+}
+
+static void must_write(const char *dir, const char *rel, const char *content) {
+    char *full = aud_path_join(dir, rel);
+    char *parent = aud_dirname(full);
+    assert(aud_mkdir_p(parent));
+    assert(aud_write_file(full, content, strlen(content)));
+    free(parent);
+    free(full);
+}
+
+static void must_write_bin(const char *dir, const char *rel, const uint8_t *buf, size_t len) {
+    char *full = aud_path_join(dir, rel);
+    char *parent = aud_dirname(full);
+    assert(aud_mkdir_p(parent));
+    assert(aud_write_file(full, buf, len));
+    free(parent);
+    free(full);
+}
+
+static bool json_arr_has_str_field(const AudJson *arr, const char *field, const char *val) {
+    if (!arr || arr->kind != AUD_JSON_ARR) return false;
+    for (size_t i = 0; i < arr->u.arr.len; i++) {
+        const char *got = aud_jobj_str(arr->u.arr.items[i], field, "");
+        if (strcmp(got, val) == 0) return true;
+    }
+    return false;
+}
+
+static const AudProofRecord *find_proof(const AudProverResult *pr, const char *id) {
+    for (size_t i = 0; i < pr->nproofs; i++) {
+        if (strcmp(pr->proofs[i].proof_id, id) == 0) return &pr->proofs[i];
+    }
+    return NULL;
+}
+
+static void test_asm(const char *tmp) {
+    char *clang = aud_find_clang(false);
+    assert(clang != NULL);
+
+    const char *clean_src =
+        "#include <stdint.h>\n"
+        "uint64_t clean_mix(uint64_t x, uint64_t y) {\n"
+        "    uint64_t z = x ^ (y + UINT64_C(0x9E3779B97F4A7C15));\n"
+        "    z ^= (z >> 30U);\n"
+        "    z *= UINT64_C(0xBF58476D1CE4E5B9);\n"
+        "    return z ^ (z >> 27U);\n"
+        "}\n";
+    const char *bad_src =
+        "#include <stdint.h>\n"
+        "extern uint64_t ext_helper(uint64_t v);\n"
+        "double bad_mix(uint64_t a, uint64_t b) {\n"
+        "    uint64_t q = (b != 0U) ? (a / b) : 0U;\n"
+        "    return (double)ext_helper(q) * 1.25;\n"
+        "}\n";
+    must_write(tmp, "asm_clean.c", clean_src);
+    must_write(tmp, "asm_bad.c", bad_src);
+
+    char *c_in = aud_path_join(tmp, "asm_clean.c");
+    char *c_obj = aud_path_join(tmp, "asm_clean_ring0.o");
+    char *b_in = aud_path_join(tmp, "asm_bad.c");
+    char *b_obj = aud_path_join(tmp, "asm_bad_ring0.o");
+
+    const char *argv_c[] = {clang, "-std=c17", "-O2", "-ffreestanding", "-mgeneral-regs-only", "-c", c_in, "-o", c_obj, NULL};
+    const char *argv_b[] = {clang, "-std=c17", "-O2", "-c", b_in, "-o", b_obj, NULL};
+    AudStr out, err;
+    int rc = -1;
+    assert(aud_exec(argv_c, NULL, &out, &err, &rc) && rc == 0);
+    aud_sb_free(&out); aud_sb_free(&err);
+    assert(aud_exec(argv_b, NULL, &out, &err, &rc) && rc == 0);
+    aud_sb_free(&out); aud_sb_free(&err);
+
+    AudStrVec p_ok; aud_sv_init(&p_ok); aud_sv_push(&p_ok, c_obj);
+    AudAsmOpts opts = {0};
+    opts.pure_gpr = true;
+    opts.zero_undef = true;
+    AudJson *r_ok = aud_asm_run(&p_ok, &opts);
+    assert(r_ok && aud_jobj_bool(r_ok, "ok", false));
+    assert(aud_jobj_int(r_ok, "undef_count", -1) == 0);
+    assert(aud_jobj_int(r_ok, "fp_simd_count", -1) == 0);
+    assert(aud_jobj_int(r_ok, "div_count", -1) == 0);
+    aud_jfree(r_ok);
+    aud_sv_free(&p_ok);
+
+    AudStrVec p_bad; aud_sv_init(&p_bad); aud_sv_push(&p_bad, b_obj);
+    AudJson *r_bad = aud_asm_run(&p_bad, &opts);
+    assert(r_bad && !aud_jobj_bool(r_bad, "ok", true));
+    assert(aud_jobj_int(r_bad, "undef_count", 0) > 0);
+    assert(aud_jobj_int(r_bad, "fp_simd_count", 0) > 0);
+    assert(aud_jobj_int(r_bad, "div_count", 0) > 0);
+    aud_jfree(r_bad);
+    aud_sv_free(&p_bad);
+
+    free(c_in); free(c_obj); free(b_in); free(b_obj); free(clang);
+    printf("  [PASS] asm\n");
+}
+
+static void test_ct(void) {
+    AudStrVec incs; aud_sv_init(&incs);
+    aud_sv_push(&incs, "tests/fixtures");
+
+    AudJson *r2 = aud_ct_run_opt("tests/fixtures/ct_kernels.c", &incs, NULL, "-O2");
+    assert(r2 && aud_jobj_int(r2, "files_compiled", 0) == 1);
+    AudJson *v2 = aud_jobj_get(r2, "violations");
+    assert(v2 && v2->kind == AUD_JSON_ARR && v2->u.arr.len > 0);
+    assert(json_arr_has_str_field(v2, "function", "dilithium_caddq_leaky"));
+    assert(json_arr_has_str_field(v2, "function", "sbox_lookup_leaky"));
+    assert(json_arr_has_str_field(v2, "function", "mod_div_leaky"));
+    assert(json_arr_has_str_field(v2, "function", "spectre_v1_leaky"));
+    assert(json_arr_has_str_field(v2, "function", "pqc_memcmp_early_exit_leaky"));
+    assert(!json_arr_has_str_field(v2, "function", "kyber_montgomery_reduce"));
+    assert(!json_arr_has_str_field(v2, "function", "curve25519_cswap"));
+    assert(!json_arr_has_str_field(v2, "function", "pqc_ct_memeq32"));
+    aud_jfree(r2);
+
+    AudJson *r3 = aud_ct_run_opt("tests/fixtures/ct_kernels.c", &incs, NULL, "-O3");
+    assert(r3 && aud_jobj_int(r3, "files_compiled", 0) == 1);
+    AudJson *v3 = aud_jobj_get(r3, "violations");
+    assert(v3 && v3->kind == AUD_JSON_ARR && v3->u.arr.len > 0);
+    assert(json_arr_has_str_field(v3, "function", "pqc_cmov_unswitch_o3_leaky"));
+    assert(!json_arr_has_str_field(v3, "function", "pqc_cmov_loop_ct"));
+    aud_jfree(r3);
+
+    aud_sv_free(&incs);
+    printf("  [PASS] ct\n");
+}
+
+static void test_bug(const char *tmp) {
+    char *dir_ok = aud_path_join(tmp, "bug_ok");
+    char *dir_bad = aud_path_join(tmp, "bug_bad");
+    must_write(dir_ok, "ok.c",
+               "#include <stdint.h>\n"
+               "uint32_t safe_add(uint32_t a, uint32_t b) { return a + b; }\n"
+               "int safe_deref(const int *p) { return p ? *p : 0; }\n");
+    must_write(dir_bad, "bad.c",
+               "#include <stdint.h>\n"
+               "#include <stdlib.h>\n"
+               "int *null_hit(size_t n) { int *p = malloc(n * sizeof(int)); p[0] = 42; return p; }\n"
+               "int div_hit(int a, int b) { return a / b; }\n"
+               "int shift_hit(int a, int s) { return a << s; }\n"
+               "int nsw_hit(int x) { return x + 1; }\n");
+
+    AudBugOpts opts = { .check_nsw = true, .include_cpp = true, .include_tests = true };
+    AudJson *ok_r = aud_hunt_bugs(dir_ok, &opts);
+    assert(ok_r && aud_jobj_int(ok_r, "files_compiled", 0) == 1);
+    AudJson *ok_f = aud_jobj_get(ok_r, "findings");
+    assert(ok_f && ok_f->kind == AUD_JSON_ARR && ok_f->u.arr.len == 0);
+    aud_jfree(ok_r);
+
+    AudJson *bad_r = aud_hunt_bugs(dir_bad, &opts);
+    assert(bad_r && aud_jobj_int(bad_r, "files_compiled", 0) == 1);
+    AudJson *bad_f = aud_jobj_get(bad_r, "findings");
+    assert(bad_f && bad_f->kind == AUD_JSON_ARR && bad_f->u.arr.len >= 4);
+    assert(json_arr_has_str_field(bad_f, "bug_id", "LLVM-NULL-DEREF"));
+    assert(json_arr_has_str_field(bad_f, "bug_id", "LLVM-DIV-BY-ZERO"));
+    assert(json_arr_has_str_field(bad_f, "bug_id", "LLVM-SHIFT-UB"));
+    assert(json_arr_has_str_field(bad_f, "bug_id", "LLVM-NSW-OVERFLOW"));
+    aud_jfree(bad_r);
+
+    AudBugOpts cpp_opts = { .check_nsw = false, .include_cpp = true, .include_tests = true };
+    AudJson *cpp_r = aud_hunt_bugs("tests/fixtures/cpp_fixture/cpp_torture.cpp", &cpp_opts);
+    assert(cpp_r && aud_jobj_int(cpp_r, "files_compiled", 0) == 1);
+    AudJson *cpp_f = aud_jobj_get(cpp_r, "findings");
+    assert(cpp_f && cpp_f->kind == AUD_JSON_ARR && cpp_f->u.arr.len >= 5);
+    assert(json_arr_has_str_field(cpp_f, "bug_id", "LLVM-STATIC-OOB"));
+    assert(json_arr_has_str_field(cpp_f, "bug_id", "LLVM-UAF"));
+    assert(json_arr_has_str_field(cpp_f, "bug_id", "LLVM-DIV-BY-ZERO"));
+    assert(json_arr_has_str_field(cpp_f, "bug_id", "LLVM-NULL-DEREF"));
+    assert(json_arr_has_str_field(cpp_f, "bug_id", "LLVM-SHIFT-UB"));
+    aud_jfree(cpp_r);
+
+    free(dir_ok);
+    free(dir_bad);
+    printf("  [PASS] bug\n");
+}
+
+static void test_gpu(const char *tmp) {
+    char *d_ok = aud_path_join(tmp, "gpu_ok");
+    char *d_bad = aud_path_join(tmp, "gpu_bad");
+    must_write(d_ok, "clean.wgsl",
+               "var<workgroup> buf: array<u32, 256>;\n"
+               "@compute @workgroup_size(64)\n"
+               "fn main(@builtin(local_invocation_id) lid: vec3<u32>) {\n"
+               "    buf[lid.x] = lid.x;\n"
+               "    workgroupBarrier();\n"
+               "}\n");
+    must_write(d_bad, "diverge.wgsl",
+               "var<workgroup> buf: array<u32, 256>;\n"
+               "@compute @workgroup_size(64)\n"
+               "fn main(@builtin(local_invocation_id) lid: vec3<u32>) {\n"
+               "    if (lid.x == 0u) {\n"
+               "        workgroupBarrier();\n"
+               "    }\n"
+               "    buf[lid.x] = lid.x;\n"
+               "}\n");
+
+    AudJson *r_ok = aud_gpu_run(d_ok);
+    assert(r_ok && aud_jobj_int(r_ok, "files_scanned", 0) == 1);
+    assert(aud_jobj_int(r_ok, "total_vetos", -1) == 0);
+    aud_jfree(r_ok);
+
+    AudJson *r_bad = aud_gpu_run(d_bad);
+    assert(r_bad && aud_jobj_int(r_bad, "files_scanned", 0) == 1);
+    assert(aud_jobj_int(r_bad, "total_vetos", 0) > 0);
+    aud_jfree(r_bad);
+
+    char *d_lidx = aud_path_join(tmp, "gpu_lidx");
+    must_write(d_lidx, "diverge_idx.wgsl",
+               "var<workgroup> buf: array<u32, 256>;\n"
+               "@compute @workgroup_size(64)\n"
+               "fn main(@builtin(local_invocation_index) idx: u32) {\n"
+               "    if (idx == 0u) {\n"
+               "        workgroupBarrier();\n"
+               "    }\n"
+               "    buf[idx] = idx;\n"
+               "}\n");
+    AudJson *r_lidx = aud_gpu_run(d_lidx);
+    assert(r_lidx && aud_jobj_int(r_lidx, "files_scanned", 0) == 1);
+    assert(aud_jobj_int(r_lidx, "total_vetos", 0) > 0);
+    aud_jfree(r_lidx);
+    free(d_lidx);
+
+    char *d_lead = aud_path_join(tmp, "gpu_leader_ok");
+    must_write(d_lead, "leader.wgsl",
+               "@group(0) @binding(0) var<storage, read_write> acc: array<atomic<u32>>;\n"
+               "@compute @workgroup_size(64)\n"
+               "fn k1(@builtin(local_invocation_id) lid_v: vec3<u32>) {\n"
+               "    let lid = lid_v.x;\n"
+               "    if (lid == 0u) {\n"
+               "        let total = 1u;\n"
+               "        if (total > 0u) { atomicAdd(&acc[0], total); }\n"
+               "    }\n"
+               "}\n"
+               "@compute @workgroup_size(8, 8)\n"
+               "fn k2(@builtin(local_invocation_index) lidx: u32) {\n"
+               "    if (lidx == 0u) {\n"
+               "        atomicAdd(&acc[1], 1u);\n"
+               "    }\n"
+               "}\n");
+    must_write(d_lead, "leader.metal",
+               "kernel void km(device atomic_uint *out [[buffer(0)]],\n"
+               "               uint tid [[thread_index_in_threadgroup]]) {\n"
+               "    if (tid == 0u) {\n"
+               "        atomic_fetch_add_explicit(out, 1u, memory_order_relaxed);\n"
+               "    }\n"
+               "}\n");
+    AudJson *r_lead = aud_gpu_run(d_lead);
+    assert(r_lead && aud_jobj_int(r_lead, "files_scanned", 0) == 2);
+    assert(aud_jobj_int(r_lead, "total_vetos", -1) == 0);
+    assert(aud_jobj_int(r_lead, "total_warns", -1) == 0);
+    aud_jfree(r_lead);
+    free(d_lead);
+
+    char *d_lbad = aud_path_join(tmp, "gpu_leader_bad");
+    must_write(d_lbad, "bad_2d.wgsl",
+               "@group(0) @binding(0) var<storage, read_write> acc: array<atomic<u32>>;\n"
+               "@compute @workgroup_size(8, 8)\n"
+               "fn k2d(@builtin(local_invocation_id) lid_v: vec3<u32>) {\n"
+               "    if (lid_v.x == 0u) { atomicAdd(&acc[0], 1u); }\n"
+               "}\n");
+    must_write(d_lbad, "bad_or.wgsl",
+               "@group(0) @binding(0) var<storage, read_write> acc: array<atomic<u32>>;\n"
+               "@compute @workgroup_size(64)\n"
+               "fn kor(@builtin(local_invocation_index) lidx: u32, @builtin(workgroup_id) wid: vec3<u32>) {\n"
+               "    if (lidx == 0u || wid.x == 0u) { atomicAdd(&acc[0], 1u); }\n"
+               "}\n");
+    must_write(d_lbad, "bad_else.wgsl",
+               "@group(0) @binding(0) var<storage, read_write> acc: array<atomic<u32>>;\n"
+               "@compute @workgroup_size(64)\n"
+               "fn kelse(@builtin(local_invocation_index) lidx: u32) {\n"
+               "    if (lidx == 0u) { } else { atomicAdd(&acc[0], 1u); }\n"
+               "}\n");
+    AudJson *r_lbad = aud_gpu_run(d_lbad);
+    assert(r_lbad && aud_jobj_int(r_lbad, "files_scanned", 0) == 3);
+    assert(aud_jobj_int(r_lbad, "total_warns", 0) == 3);
+    aud_jfree(r_lbad);
+    free(d_lbad);
+
+    free(d_ok);
+    free(d_bad);
+    printf("  [PASS] gpu\n");
+}
+
+static void put_u32_leb(AudStr *s, uint32_t v) {
+    do {
+        uint8_t b = (uint8_t)(v & 0x7Fu);
+        v >>= 7u;
+        if (v) b |= 0x80u;
+        aud_sb_putc(s, (char)b);
+    } while (v);
+}
+
+static void add_wasm_sec(AudStr *m, uint8_t id, const AudStr *body) {
+    aud_sb_putc(m, (char)id);
+    put_u32_leb(m, (uint32_t)body->len);
+    aud_sb_putsn(m, body->data, body->len);
+}
+
+static void write_synth_wasm(const char *path, bool with_imp, bool with_exp,
+                             uint8_t mem_min, bool mem_has_max, uint8_t mem_max,
+                             const uint8_t *code, size_t code_len,
+                             const char *data_bytes, size_t data_len,
+                             const char *custom_str) {
+    AudStr m;
+    aud_sb_init(&m);
+    aud_sb_putsn(&m, "\0asm\x01\x00\x00\x00", 8);
+    if (with_imp) {
+        AudStr b; aud_sb_init(&b);
+        aud_sb_putc(&b, 1);
+        aud_sb_putc(&b, 3); aud_sb_putsn(&b, "env", 3);
+        aud_sb_putc(&b, 5); aud_sb_putsn(&b, "abort", 5);
+        aud_sb_putc(&b, 0); aud_sb_putc(&b, 0);
+        add_wasm_sec(&m, 2, &b);
+        aud_sb_free(&b);
+    }
+    if (mem_min > 0 || mem_has_max) {
+        AudStr b; aud_sb_init(&b);
+        aud_sb_putc(&b, 1);
+        aud_sb_putc(&b, mem_has_max ? 1 : 0);
+        put_u32_leb(&b, mem_min);
+        if (mem_has_max) put_u32_leb(&b, mem_max);
+        add_wasm_sec(&m, 5, &b);
+        aud_sb_free(&b);
+    }
+    if (with_exp) {
+        AudStr b; aud_sb_init(&b);
+        aud_sb_putc(&b, 1);
+        aud_sb_putc(&b, 3); aud_sb_putsn(&b, "run", 3);
+        aud_sb_putc(&b, 0); aud_sb_putc(&b, 0);
+        add_wasm_sec(&m, 7, &b);
+        aud_sb_free(&b);
+    }
+    if (code && code_len > 0) {
+        AudStr fn; aud_sb_init(&fn);
+        aud_sb_putc(&fn, 0); /* 0 local decls */
+        aud_sb_putsn(&fn, (const char *)code, code_len);
+        AudStr b; aud_sb_init(&b);
+        aud_sb_putc(&b, 1);
+        put_u32_leb(&b, (uint32_t)fn.len);
+        aud_sb_putsn(&b, fn.data, fn.len);
+        aud_sb_free(&fn);
+        add_wasm_sec(&m, 10, &b);
+        aud_sb_free(&b);
+    }
+    if (data_bytes && data_len > 0) {
+        AudStr b; aud_sb_init(&b);
+        aud_sb_putc(&b, 1);
+        aud_sb_putc(&b, 1); /* passive data segment */
+        put_u32_leb(&b, (uint32_t)data_len);
+        aud_sb_putsn(&b, data_bytes, data_len);
+        add_wasm_sec(&m, 11, &b);
+        aud_sb_free(&b);
+    }
+    if (custom_str) {
+        AudStr b; aud_sb_init(&b);
+        aud_sb_putc(&b, 4); aud_sb_putsn(&b, "name", 4);
+        aud_sb_puts(&b, custom_str);
+        add_wasm_sec(&m, 0, &b);
+        aud_sb_free(&b);
+    }
+    assert(aud_write_file(path, m.data, m.len));
+    aud_sb_free(&m);
+}
+
+static void test_wasm(const char *tmp) {
+    char *dir = aud_path_join(tmp, "wasm_suite");
+    assert(aud_mkdir_p(dir));
+    char *p_clean = aud_path_join(dir, "clean.wasm");
+    char *p_imp = aud_path_join(dir, "imp.wasm");
+    char *p_noexp = aud_path_join(dir, "noexp.wasm");
+    char *p_float = aud_path_join(dir, "float.wasm");
+    char *p_simd = aud_path_join(dir, "simd.wasm");
+    char *p_ci = aud_path_join(dir, "ci.wasm");
+    char *p_grow = aud_path_join(dir, "grow.wasm");
+    char *p_leak = aud_path_join(dir, "leak.wasm");
+    char *p_skip = aud_path_join(dir, "node_modules/ignored.wasm");
+
+    /* Pure integer code w/ immediate 0x43, br_table, i64.extend_i32_s/u (0xAC/0xAD), bulk memory.copy */
+    static const uint8_t CLEAN_CODE[] = {
+        0x02, 0x40, 0x41, 0x43, 0x0E, 0x02, 0x00, 0x43, 0x00, 0x0B,
+        0xAC, 0xAD, 0xFC, 0x0A, 0x00, 0x00, 0x0B
+    };
+    static const uint8_t FLOAT_CODE[] = { 0x43, 0x00, 0x00, 0x80, 0x3F, 0x1A, 0x0B };
+    static const uint8_t SIMD_CODE[] = {
+        0xFD, 0x0C, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+        0xFD, 0x54, 0x00, 0x00, 0x01, 0x0B
+    };
+    static const uint8_t CI_CODE[] = { 0x11, 0x00, 0x00, 0x0B };
+    static const uint8_t GROW_CODE[] = { 0x40, 0x00, 0x1A, 0x0B };
+
+    write_synth_wasm(p_clean, false, true, 2, true, 8, CLEAN_CODE, sizeof(CLEAN_CODE), "ok", 2, "clean");
+    write_synth_wasm(p_imp, true, true, 1, false, 0, NULL, 0, NULL, 0, NULL);
+    write_synth_wasm(p_noexp, false, false, 1, false, 0, NULL, 0, NULL, 0, NULL);
+    write_synth_wasm(p_float, false, true, 0, false, 0, FLOAT_CODE, sizeof(FLOAT_CODE), NULL, 0, NULL);
+    write_synth_wasm(p_simd, false, true, 0, false, 0, SIMD_CODE, sizeof(SIMD_CODE), NULL, 0, NULL);
+    write_synth_wasm(p_ci, false, true, 0, false, 0, CI_CODE, sizeof(CI_CODE), NULL, 0, NULL);
+    write_synth_wasm(p_grow, false, true, 0, false, 0, GROW_CODE, sizeof(GROW_CODE), NULL, 0, NULL);
+    static const char LEAK_DATA[] = "a/Users/x\0b/home/y";
+    write_synth_wasm(p_leak, false, true, 0, false, 0, NULL, 0, LEAK_DATA, sizeof(LEAK_DATA) - 1, "C:\\Users\\z");
+    write_synth_wasm(p_skip, true, false, 0, false, 0, NULL, 0, NULL, 0, NULL);
+
+    AudWasmOpts r0 = { .ring0 = true, .no_path_leaks = true, .max_bytes = 0, .max_pages = 4 };
+    AudJson *jc = aud_wasm_inspect_file(p_clean, &r0);
+    assert(aud_jobj_bool(jc, "ok", false) && aud_jobj_bool(jc, "valid", false));
+    assert(aud_jobj_int(jc, "initial_pages", -1) == 2 && aud_jobj_int(jc, "max_pages", -1) == 8);
+    assert(aud_jobj_int(jc, "float_ops", -1) == 0 && aud_jobj_int(jc, "simd_ops", -1) == 0);
+    assert(aud_jobj_int(jc, "path_leaks", -1) == 0);
+    aud_jfree(jc);
+
+    AudWasmOpts mp = { .ring0 = true, .no_path_leaks = true, .max_bytes = 0, .max_pages = 1 };
+    AudJson *jmp = aud_wasm_inspect_file(p_clean, &mp);
+    assert(!aud_jobj_bool(jmp, "ok", true));
+    aud_jfree(jmp);
+
+    AudWasmOpts mb = { .ring0 = false, .no_path_leaks = true, .max_bytes = 8, .max_pages = 0 };
+    AudJson *jmb = aud_wasm_inspect_file(p_clean, &mb);
+    assert(!aud_jobj_bool(jmb, "ok", true));
+    aud_jfree(jmb);
+
+    AudJson *ji = aud_wasm_inspect_file(p_imp, &r0);
+    assert(!aud_jobj_bool(ji, "ok", true) && aud_jobj_int(ji, "import_count", 0) == 1);
+    aud_jfree(ji);
+
+    AudJson *jn = aud_wasm_inspect_file(p_noexp, &r0);
+    assert(!aud_jobj_bool(jn, "ok", true) && aud_jobj_int(jn, "export_count", -1) == 0);
+    aud_jfree(jn);
+
+    AudJson *jf = aud_wasm_inspect_file(p_float, &r0);
+    assert(!aud_jobj_bool(jf, "ok", true) && aud_jobj_int(jf, "float_ops", 0) == 1);
+    aud_jfree(jf);
+
+    AudJson *js = aud_wasm_inspect_file(p_simd, &r0);
+    assert(!aud_jobj_bool(js, "ok", true) && aud_jobj_int(js, "simd_ops", 0) == 2);
+    aud_jfree(js);
+
+    AudJson *jci = aud_wasm_inspect_file(p_ci, &r0);
+    assert(!aud_jobj_bool(jci, "ok", true) && aud_jobj_int(jci, "call_indirect_ops", 0) == 1);
+    aud_jfree(jci);
+
+    AudJson *jg = aud_wasm_inspect_file(p_grow, &r0);
+    assert(!aud_jobj_bool(jg, "ok", true) && aud_jobj_int(jg, "memory_grow_ops", 0) == 1);
+    aud_jfree(jg);
+
+    AudWasmOpts nr0 = { .ring0 = false, .no_path_leaks = true, .max_bytes = 0, .max_pages = 0 };
+    AudJson *jl = aud_wasm_inspect_file(p_leak, &nr0);
+    assert(!aud_jobj_bool(jl, "ok", true) && aud_jobj_int(jl, "path_leaks", 0) == 3);
+    aud_jfree(jl);
+
+    AudWasmOpts allow = { .ring0 = false, .no_path_leaks = false, .max_bytes = 0, .max_pages = 0 };
+    AudJson *jla = aud_wasm_inspect_file(p_leak, &allow);
+    assert(aud_jobj_bool(jla, "ok", false));
+    aud_jfree(jla);
+
+    AudStrVec sv; aud_sv_init(&sv);
+    aud_sv_push(&sv, dir);
+    AudJson *jr = aud_wasm_run(&sv, &nr0);
+    assert(aud_jobj_int(jr, "files_audited", -1) == 8); /* node_modules/ignored.wasm skipped */
+    assert(!aud_jobj_bool(jr, "ok", true));
+    aud_jfree(jr);
+    aud_sv_free(&sv);
+
+    free(p_clean); free(p_imp); free(p_noexp); free(p_float); free(p_simd);
+    free(p_ci); free(p_grow); free(p_leak); free(p_skip); free(dir);
+    printf("  [PASS] wasm\n");
+}
+
+static void test_sha256(void) {
+    char hex[65];
+    aud_sha256_hex("", 0, hex);
+    assert(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+    aud_sha256_hex("abc", 3, hex);
+    assert(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+    printf("  [PASS] sha256\n");
+}
+
+static void test_mdl(const char *tmp) {
+    char *d1 = aud_path_join(tmp, "mdl_r1");
+    char *d2 = aud_path_join(tmp, "mdl_r2");
+    const char *clone_a =
+        "int compute_alpha_kernel(int *dst, const int *src, int n, int bias) {\n"
+        "    int acc = bias;\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        int val = src[i];\n"
+        "        if (val > 0) { acc += val * 3; dst[i] = val + bias; }\n"
+        "        else { acc -= val; dst[i] = bias - val; }\n"
+        "    }\n"
+        "    if (acc > 1000) { acc = 1000; }\n"
+        "    if (acc < -1000) { acc = -1000; }\n"
+        "    return acc;\n"
+        "}\n";
+    const char *clone_b =
+        "int evaluate_beta_kernel(int *out_buf, const int *in_buf, int len, int offset) {\n"
+        "    int sum = offset;\n"
+        "    for (int k = 0; k < len; k++) {\n"
+        "        int elem = in_buf[k];\n"
+        "        if (elem > 0) { sum += elem * 3; out_buf[k] = elem + offset; }\n"
+        "        else { sum -= elem; out_buf[k] = offset - elem; }\n"
+        "    }\n"
+        "    if (sum > 1000) { sum = 1000; }\n"
+        "    if (sum < -1000) { sum = -1000; }\n"
+        "    return sum;\n"
+        "}\n";
+    must_write(d1, "a.c", clone_a);
+    must_write(d2, "b.c", clone_b);
+
+    AudStrVec roots; aud_sv_init(&roots);
+    aud_sv_push(&roots, d1);
+    aud_sv_push(&roots, d2);
+    AudMdlOpts opts = { .roots = &roots, .top_pairs = 10, .max_ncd_eval = 16, .strict = false };
+    AudJson *res = aud_mdl_run(&opts);
+    assert(res && aud_jobj_int(res, "duplicate_pairs", 0) >= 1);
+    aud_jfree(res);
+    aud_sv_free(&roots);
+    free(d1);
+    free(d2);
+
+    /* TS/JS alpha-clone + intra-repo detection */
+    char *di = aud_path_join(tmp, "mdl_intra_ts");
+    const char *ts_a =
+        "export function computeAlphaKernel(dst: number[], src: number[], n: number, bias: number): number {\n"
+        "    let acc = bias;\n"
+        "    for (let i = 0; i < n; i++) {\n"
+        "        const val = src[i];\n"
+        "        if (val > 0) { acc += val * 3; dst[i] = val + bias; }\n"
+        "        else { acc -= val; dst[i] = bias - val; }\n"
+        "    }\n"
+        "    if (acc > 1000) { acc = 1000; }\n"
+        "    if (acc < -1000) { acc = -1000; }\n"
+        "    return acc;\n"
+        "}\n";
+    const char *ts_b =
+        "export function evaluateBetaKernel(outBuf: number[], inBuf: number[], len: number, offset: number): number {\n"
+        "    let sum = offset;\n"
+        "    for (let k = 0; k < len; k++) {\n"
+        "        const elem = inBuf[k];\n"
+        "        if (elem > 0) { sum += elem * 3; outBuf[k] = elem + offset; }\n"
+        "        else { sum -= elem; outBuf[k] = offset - elem; }\n"
+        "    }\n"
+        "    if (sum > 1000) { sum = 1000; }\n"
+        "    if (sum < -1000) { sum = -1000; }\n"
+        "    return sum;\n"
+        "}\n";
+    must_write(di, "alpha.ts", ts_a);
+    must_write(di, "beta.ts", ts_b);
+
+    AudStrVec iroots; aud_sv_init(&iroots);
+    aud_sv_push(&iroots, di);
+    AudMdlOpts iopts = { .roots = &iroots, .top_pairs = 10, .max_ncd_eval = 16, .strict = false };
+    AudJson *rx = aud_mdl_run_ex(&iopts, false);
+    assert(rx && aud_jobj_int(rx, "duplicate_pairs", -1) == 0);
+    aud_jfree(rx);
+    AudJson *ri = aud_mdl_run_ex(&iopts, true);
+    assert(ri && aud_jobj_int(ri, "duplicate_pairs", 0) >= 1);
+    aud_jfree(ri);
+    aud_sv_free(&iroots);
+    free(di);
+
+    printf("  [PASS] mdl\n");
+}
+
+static void test_scan(const char *tmp) {
+    /* Minimal valid WASM (0 imports, 1 empty export): magic+ver + empty export sec(7) count=1 "f" func 0 */
+    static const uint8_t WASM_CLEAN[] = {
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x07, 0x05, 0x01, 0x01, 'f', 0x00, 0x00
+    };
+    /* WASM with 1 host import ("e"."h" func 0) */
+    static const uint8_t WASM_IMP[] = {
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x02, 0x07, 0x01, 0x01, 'e', 0x01, 'h', 0x00, 0x00
+    };
+
+    char *r_ok = aud_path_join(tmp, "scan_ok");
+    must_write(r_ok, "core/good_ring0.h", "#ifndef G_H\n#define G_H\n#include <stdint.h>\n#endif\n");
+    must_write(r_ok, "core/good_ring0.c", "#include \"good_ring0.h\"\nint ok_fn(int x) { return x; }\n");
+    must_write(r_ok, "Spec.lean", "theorem trivial_ok : True := by trivial\n");
+    must_write_bin(r_ok, "ok.wasm", WASM_CLEAN, sizeof(WASM_CLEAN));
+
+    AudFactBase *fb_ok = aud_extract_repo_facts(r_ok, true, true);
+    AudProverResult *pr_ok = aud_run_static_proofs(fb_ok);
+    assert(pr_ok->nproofs == 6);
+    assert(pr_ok->violated == 0);
+    assert(strcmp(find_proof(pr_ok, "DL-INCLUDE-ACYCLIC")->status, "PROVED") == 0);
+    assert(strcmp(find_proof(pr_ok, "DL-CORE-ISOLATION")->status, "PROVED") == 0);
+    assert(strcmp(find_proof(pr_ok, "DL-LEAN-AXIOM-SOUNDNESS")->status, "PROVED") == 0);
+    assert(strcmp(find_proof(pr_ok, "DL-WASM-FREESTANDING")->status, "PROVED") == 0);
+    aud_prover_result_free(pr_ok);
+    aud_fact_base_free(fb_ok);
+    free(r_ok);
+
+    char *r_bad = aud_path_join(tmp, "scan_bad");
+    must_write(r_bad, "a.h", "#include \"b.h\"\n");
+    must_write(r_bad, "b.h", "#include \"a.h\"\n");
+    must_write(r_bad, "core/bad_ring0.c", "#include <stdio.h>\nint f(void) { return 0; }\n");
+    must_write(r_bad, "Bad.lean", "theorem hole : 1 = 2 := by sorry\n");
+    must_write_bin(r_bad, "bad.wasm", WASM_IMP, sizeof(WASM_IMP));
+
+    AudFactBase *fb_bad = aud_extract_repo_facts(r_bad, true, true);
+    AudProverResult *pr_bad = aud_run_static_proofs(fb_bad);
+    assert(strcmp(find_proof(pr_bad, "DL-INCLUDE-ACYCLIC")->status, "VIOLATION") == 0);
+    assert(strcmp(find_proof(pr_bad, "DL-CORE-ISOLATION")->status, "VIOLATION") == 0);
+    assert(strcmp(find_proof(pr_bad, "DL-LEAN-AXIOM-SOUNDNESS")->status, "VIOLATION") == 0);
+    assert(strcmp(find_proof(pr_bad, "DL-WASM-FREESTANDING")->status, "VIOLATION") == 0);
+    aud_prover_result_free(pr_bad);
+    aud_fact_base_free(fb_bad);
+    free(r_bad);
+
+    /* Lean `admit` detection + JS/TS relative import cycle */
+    char *r_admit = aud_path_join(tmp, "scan_admit");
+    must_write(r_admit, "Admit.lean", "theorem hole : True := by admit\n");
+    AudFactBase *fb_adm = aud_extract_repo_facts(r_admit, false, true);
+    AudProverResult *pr_adm = aud_run_static_proofs(fb_adm);
+    assert(strcmp(find_proof(pr_adm, "DL-LEAN-AXIOM-SOUNDNESS")->status, "VIOLATION") == 0);
+    aud_prover_result_free(pr_adm);
+    aud_fact_base_free(fb_adm);
+    free(r_admit);
+
+    char *r_js_type = aud_path_join(tmp, "scan_js_type_cycle");
+    must_write(r_js_type, "i18n.ts", "import type { Locale } from './types';\nexport type Msg = Locale;\n");
+    must_write(r_js_type, "types.ts", "import type { Msg } from './i18n';\nexport type Locale = 'en' | Msg;\n");
+    AudFactBase *fb_jst = aud_extract_repo_facts(r_js_type, false, true);
+    AudProverResult *pr_jst = aud_run_static_proofs(fb_jst);
+    assert(strcmp(find_proof(pr_jst, "DL-INCLUDE-ACYCLIC")->status, "VIOLATION") != 0);
+    aud_prover_result_free(pr_jst);
+    aud_fact_base_free(fb_jst);
+    free(r_js_type);
+
+    char *r_js = aud_path_join(tmp, "scan_js_cycle");
+    must_write(r_js, "a.ts", "import { b } from './b.js';\nexport const a = b + 1;\n");
+    must_write(r_js, "b.ts", "import { a } from './a';\nexport const b = a + 1;\n");
+    AudFactBase *fb_js = aud_extract_repo_facts(r_js, false, true);
+    AudProverResult *pr_js = aud_run_static_proofs(fb_js);
+    assert(strcmp(find_proof(pr_js, "DL-INCLUDE-ACYCLIC")->status, "VIOLATION") == 0);
+    aud_prover_result_free(pr_js);
+    aud_fact_base_free(fb_js);
+    free(r_js);
+
+    printf("  [PASS] scan\n");
+}
+
+static void test_cli(const char *tmp) {
+    AudStr out, err;
+    int rc = -1;
+    const char *v_argv[] = {"./build/auditor", "--version", NULL};
+    assert(aud_exec(v_argv, NULL, &out, &err, &rc) && rc == 0);
+    assert(strstr(out.data, "auditor 4.1.0") != NULL);
+    aud_sb_free(&out); aud_sb_free(&err);
+
+    const char *s_argv[] = {"./build/auditor", "scan", "-C", ".", "--strict", NULL};
+    assert(aud_exec(s_argv, NULL, &out, &err, &rc) && rc == 0);
+    assert(strstr(out.data, "violated=0") != NULL);
+    aud_sb_free(&out); aud_sb_free(&err);
+
+    /* scan --bugs enables --check-nsw by default; --no-check-nsw opts out */
+    char *nsw_dir = aud_path_join(tmp, "cli_nsw_default");
+    must_write(nsw_dir, "nsw.c", "int nsw_hit(int x) { return x + 1; }\n");
+    const char *sn_def[] = {"./build/auditor", "scan", "-C", nsw_dir, "--bugs", "--strict", NULL};
+    assert(aud_exec(sn_def, NULL, &out, &err, &rc) && rc == 1);
+    assert(strstr(out.data, "bugs=1") != NULL);
+    aud_sb_free(&out); aud_sb_free(&err);
+
+    const char *sn_off[] = {"./build/auditor", "scan", "-C", nsw_dir, "--bugs", "--no-check-nsw", "--strict", NULL};
+    assert(aud_exec(sn_off, NULL, &out, &err, &rc) && rc == 0);
+    assert(strstr(out.data, "bugs=0") != NULL);
+    aud_sb_free(&out); aud_sb_free(&err);
+    free(nsw_dir);
+
+    /* fleet --mdl --with-intra --strict catches intra-repo clones and passes when clean */
+    char *fl_bad = aud_path_join(tmp, "cli_fleet_bad");
+    const char *c_a =
+        "int compute_alpha_kernel(int *dst, const int *src, int n, int bias) {\n"
+        "    int acc = bias;\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        int val = src[i];\n"
+        "        if (val > 0) { acc += val * 3; dst[i] = val + bias; }\n"
+        "        else { acc -= val; dst[i] = bias - val; }\n"
+        "    }\n"
+        "    if (acc > 1000) { acc = 1000; }\n"
+        "    if (acc < -1000) { acc = -1000; }\n"
+        "    return acc;\n"
+        "}\n";
+    const char *c_b =
+        "int evaluate_beta_kernel(int *out_buf, const int *in_buf, int len, int offset) {\n"
+        "    int sum = offset;\n"
+        "    for (int k = 0; k < len; k++) {\n"
+        "        int elem = in_buf[k];\n"
+        "        if (elem > 0) { sum += elem * 3; out_buf[k] = elem + offset; }\n"
+        "        else { sum -= elem; out_buf[k] = offset - elem; }\n"
+        "    }\n"
+        "    if (sum > 1000) { sum = 1000; }\n"
+        "    if (sum < -1000) { sum = -1000; }\n"
+        "    return sum;\n"
+        "}\n";
+    must_write(fl_bad, "repo_one/a.c", c_a);
+    must_write(fl_bad, "repo_one/b.c", c_b);
+    const char *fb_argv[] = {"./build/auditor", "fleet", "--root", fl_bad, "--mdl", "--with-intra", "--strict", NULL};
+    assert(aud_exec(fb_argv, NULL, &out, &err, &rc) && rc == 1);
+    assert(strstr(out.data, "dups=1") != NULL && strstr(out.data, "[DUP]") != NULL);
+    aud_sb_free(&out); aud_sb_free(&err);
+    free(fl_bad);
+
+    char *fl_ok = aud_path_join(tmp, "cli_fleet_ok");
+    must_write(fl_ok, "repo_one/a.c", c_a);
+    must_write(fl_ok, "repo_one/other.c", "unsigned mix_u(unsigned x) { return (x ^ 0x5Au) * 17u + 3u; }\n");
+    const char *fo_argv[] = {"./build/auditor", "fleet", "--root", fl_ok, "--mdl", "--with-intra", "--strict", NULL};
+    assert(aud_exec(fo_argv, NULL, &out, &err, &rc) && rc == 0);
+    assert(strstr(out.data, "dups=0") != NULL);
+    aud_sb_free(&out); aud_sb_free(&err);
+    free(fl_ok);
+
+    const char *w_argv[] = {"./build/auditor", "wasm", "--help", NULL};
+    assert(aud_exec(w_argv, NULL, &out, &err, &rc) && rc == 0);
+    assert(strstr(out.data, "auditor wasm") != NULL);
+    aud_sb_free(&out); aud_sb_free(&err);
+
+    const char *old_argv[] = {"./build/auditor", "flow", ".", NULL};
+    assert(aud_exec(old_argv, NULL, &out, &err, &rc) && rc == 2);
+    aud_sb_free(&out); aud_sb_free(&err);
+
+    printf("  [PASS] cli\n");
+}
+
+int main(void) {
+    char tmpl[] = "/tmp/aud_test_XXXXXX";
+    char *tmp = mkdtemp(tmpl);
+    assert(tmp != NULL);
+
+    printf("[AUDITOR v%s C17 TEST SUITE]\n", AUD_VERSION);
+    test_sha256();
+    test_asm(tmp);
+    test_ct();
+    test_bug(tmp);
+    test_gpu(tmp);
+    test_wasm(tmp);
+    test_mdl(tmp);
+    test_scan(tmp);
+    test_cli(tmp);
+
+    rm_rf(tmp);
+    printf("AUDITOR_C17_TESTS_PASS (9/9)\n");
+    return 0;
+}

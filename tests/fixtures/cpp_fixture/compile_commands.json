@@ -1,0 +1,6 @@
+[
+  {
+    "command": "clang++ -std=c++20 -fexceptions -c cpp_exceptions.cpp -o cpp_exceptions.o",
+    "file": "cpp_exceptions.cpp"
+  }
+]
