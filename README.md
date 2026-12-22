@@ -35,3 +35,10 @@ auditor scan -C . --bugs --strict
 ```
 
 Set `AUDITOR_SIBLING_ROOT=<dir>` if your project includes headers from sibling repositories outside its parent directory.
+
+## AI Agent Integration
+
+Auditor ships first-class agent instructions inspired by AI-native verification workflows:
+
+- [`AGENTS.md`](AGENTS.md) — drop-in task routing and `--strict` verification rules for coding agents (Claude Code, Cursor, Codex, etc.).
+- [`skills/auditor/SKILL.md`](skills/auditor/SKILL.md) — reusable Agent Skill with exact CLI recipes, JSON/Markdown export flags, and failure triage.
