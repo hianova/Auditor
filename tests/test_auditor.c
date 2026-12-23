@@ -1003,6 +1003,106 @@ static void test_phase_transition(void) {
     printf("  [PASS] phase_transition\n");
 }
 
+static void test_mcp(void) {
+    /* 1. initialize */
+    char *r_init = aud_mcp_handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}");
+    assert(r_init != NULL);
+    AudJson *ji = aud_json_parse(r_init);
+    free(r_init);
+    assert(ji != NULL);
+    AudJson *res = aud_jobj_get(ji, "result");
+    assert(res && res->kind == AUD_JSON_OBJ);
+    assert(aud_jobj_get(res, "capabilities") != NULL);
+    AudJson *sinfo = aud_jobj_get(res, "serverInfo");
+    assert(sinfo && strcmp(aud_jobj_str(sinfo, "name", ""), "auditor") == 0);
+    aud_jfree(ji);
+
+    /* 2. notifications/initialized -> NULL (no reply) */
+    char *r_notif = aud_mcp_handle_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+    assert(r_notif == NULL);
+
+    /* 3. tools/list -> 5 tools */
+    char *r_list = aud_mcp_handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
+    assert(r_list != NULL);
+    AudJson *jl = aud_json_parse(r_list);
+    free(r_list);
+    assert(jl != NULL);
+    AudJson *lres = aud_jobj_get(jl, "result");
+    AudJson *tools = lres ? aud_jobj_get(lres, "tools") : NULL;
+    assert(tools && tools->kind == AUD_JSON_ARR && tools->u.arr.len == 5u);
+    aud_jfree(jl);
+
+    /* 4. tools/call auditor_phase_snippet on xorshift64_f2 */
+    char *r_ph = aud_mcp_handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{"
+        "\"name\":\"auditor_phase_snippet\",\"arguments\":{"
+        "\"src\":\"#include <stdint.h>\\nuint64_t xorshift64_f2(uint64_t x){x^=x<<13;x^=x>>7;x^=x<<17;return x;}\\n\","
+        "\"name\":\"xs.c\"}}}");
+    assert(r_ph != NULL);
+    AudJson *jp = aud_json_parse(r_ph);
+    free(r_ph);
+    assert(jp != NULL);
+    AudJson *pres = aud_jobj_get(jp, "result");
+    assert(pres && !aud_jobj_bool(pres, "isError", true));
+    AudJson *pcont = aud_jobj_get(pres, "content");
+    assert(pcont && pcont->kind == AUD_JSON_ARR && pcont->u.arr.len == 1u);
+    const char *ptxt = aud_jobj_str(pcont->u.arr.items[0], "text", "");
+    AudJson *pobj = aud_json_parse(ptxt);
+    assert(pobj != NULL);
+    assert(aud_jobj_int(pobj, "gauss_solved", 0) == 1);
+    assert(aud_jobj_int(pobj, "alg_conflicts", -1) == 0);
+    assert(strcmp(aud_jobj_str(pobj, "provenance", ""), "f2_gauss_exact") == 0);
+    assert(strcmp(aud_jobj_str(pobj, "phase_class", ""), "LINEAR_POD") == 0);
+    aud_jfree(pobj);
+    aud_jfree(jp);
+
+    /* 5. tools/call auditor_h1_probe */
+    char *r_h1 = aud_mcp_handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"auditor_h1_probe\",\"arguments\":{}}}");
+    assert(r_h1 != NULL);
+    AudJson *jh = aud_json_parse(r_h1);
+    free(r_h1);
+    assert(jh != NULL);
+    AudJson *hcont = aud_jobj_get(aud_jobj_get(jh, "result"), "content");
+    AudJson *hobj = aud_json_parse(aud_jobj_str(hcont->u.arr.items[0], "text", ""));
+    assert(hobj && aud_jobj_bool(hobj, "h1_obstructed", false) == true);
+    aud_jfree(hobj);
+    aud_jfree(jh);
+
+    /* 6. tools/call auditor_bug_check pagination contract */
+    char *r_bug = aud_mcp_handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{"
+        "\"name\":\"auditor_bug_check\",\"arguments\":{\"path\":\"csrc\",\"limit\":2,\"offset\":0}}}");
+    assert(r_bug != NULL);
+    AudJson *jb = aud_json_parse(r_bug);
+    free(r_bug);
+    assert(jb != NULL);
+    AudJson *bcont = aud_jobj_get(aud_jobj_get(jb, "result"), "content");
+    AudJson *bobj = aud_json_parse(aud_jobj_str(bcont->u.arr.items[0], "text", ""));
+    assert(bobj != NULL);
+    assert(aud_jobj_int(bobj, "offset", -1) == 0);
+    assert(aud_jobj_int(bobj, "limit", -1) == 2);
+    assert(aud_jobj_get(bobj, "total") != NULL);
+    assert(aud_jobj_get(bobj, "has_more") != NULL);
+    aud_jfree(bobj);
+    aud_jfree(jb);
+
+    /* 7. unknown method -> JSON-RPC -32601 */
+    char *r_unk = aud_mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"no/such\"}");
+    assert(r_unk != NULL);
+    AudJson *ju = aud_json_parse(r_unk);
+    free(r_unk);
+    assert(ju != NULL);
+    AudJson *uerr = aud_jobj_get(ju, "error");
+    assert(uerr && aud_jobj_int(uerr, "code", 0) == -32601);
+    aud_jfree(ju);
+
+    printf("  [PASS] mcp\n");
+}
+
 int main(void) {
     char tmpl[] = "/tmp/aud_test_XXXXXX";
     char *tmp = mkdtemp(tmpl);
@@ -1018,10 +1118,11 @@ int main(void) {
     test_mdl(tmp);
     test_mdl_history(tmp);
     test_phase_transition();
+    test_mcp();
     test_scan(tmp);
     test_cli(tmp);
 
     rm_rf(tmp);
-    printf("AUDITOR_C17_TESTS_PASS (11/11)\n");
+    printf("AUDITOR_C17_TESTS_PASS (12/12)\n");
     return 0;
 }

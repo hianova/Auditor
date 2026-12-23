@@ -73,6 +73,13 @@ auditor phase src/ --out-md /tmp/phase.md --out-json /tmp/phase.json
 auditor phase --root /path/to/repos --max-files 40 --timeout-ms 35 --out-md /tmp/phase_sweep.md --out-json /tmp/phase_sweep.json
 ```
 
+### Native MCP Server (stdio JSON-RPC 2.0)
+
+```sh
+# Exposes 5 paginated tools with provenance tags (auditor_phase_snippet, auditor_h1_probe, auditor_bug_check, auditor_mdl_check, auditor_scan_repo)
+auditor mcp
+```
+
 ## 3. Machine-Readable Output
 
 All core subcommands support `--out-json <path>` (and `--out-md <path>` for `mdl`, `mdl --history`, and `phase`). Prefer `--strict` in automated fix loops and stop only when exit status is `0`.

@@ -43,7 +43,8 @@ static void print_usage(void) {
            "  asm      Disassemble & audit .o objects (Pure-GPR, zero-undef, max-stack, dups, `--ring0-gate`, `--check-cross-tu`)\n"
            "  mdl      Structural a-MDL cross/intra-repo clone (`--intra`), ecosystem compression, `--group` & `--history` audit\n"
            "  fleet    Cross-repo `scan` aggregation with optional `--mdl`, `--with-intra`, `--strict`\n"
-           "  phase    Compression-to-NP phase scan (a-MDL rho_alpha, LLVM IR mu/betti1, bounded Z3 conflicts, Spearman r_s)\n",
+           "  phase    Compression-to-NP phase scan (a-MDL rho_alpha, LLVM IR mu/betti1, bounded Z3 conflicts, Spearman r_s)\n"
+           "  mcp      Native pure-C17 stdio JSON-RPC 2.0 MCP server with paginated tools & provenance\n",
            AUD_VERSION);
 }
 
@@ -1060,6 +1061,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "mdl") == 0) return cmd_mdl(argc, argv);
     if (strcmp(cmd, "fleet") == 0) return cmd_fleet(argc, argv);
     if (strcmp(cmd, "phase") == 0) return aud_cmd_phase(argc, argv);
+    if (strcmp(cmd, "mcp") == 0) return aud_cmd_mcp(argc, argv);
 
     fprintf(stderr, "error: unrecognized subcommand '%s'\n", cmd);
     return 2;

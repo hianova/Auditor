@@ -1250,9 +1250,27 @@ static void analyze_c_ast_fallback(const char *src, IrStats *out) {
 
 /* ---- Analyze single buffer (public helper used by tests) ---- */
 
+static size_t detect_phase_workers(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) return 4u;
+    if (n > 16) return 16u;
+    return (size_t)n;
+}
+
+static const char *row_provenance(const PhaseRow *r) {
+    if (r->llvm_compiled > 0u && r->ast_fallback == 0u) {
+        if (r->gauss_solved > 0u && r->alg_conflicts == 0u) return "f2_gauss_exact";
+        return "llvm_z3_exact";
+    }
+    if (r->llvm_compiled > 0u && r->ast_fallback > 0u) return "llvm_plus_ast_heuristic";
+    if (r->ast_fallback > 0u) return "ast_heuristic";
+    return "none";
+}
+
 static AudJson *row_to_json(const PhaseRow *r) {
     AudJson *o = aud_jobj();
     aud_jobj_set(o, "label", aud_jstr(r->label ? r->label : ""));
+    aud_jobj_set(o, "provenance", aud_jstr(row_provenance(r)));
     aud_jobj_set(o, "files_scanned", aud_jint((int64_t)r->files_scanned));
     aud_jobj_set(o, "raw_bytes", aud_jint((int64_t)r->raw_bytes));
     aud_jobj_set(o, "pod_floor_bytes", aud_jint((int64_t)r->pod_floor_bytes));
@@ -2062,7 +2080,7 @@ int aud_cmd_phase(int argc, char **argv) {
             .paths = &paths, .labels = &labels, .clang = clang,
             .max_files = max_files, .timeout_ms = timeout_ms, .rows = rows
         };
-        aud_parallel_for(n, phase_worker, &ctx, 4u);
+        aud_parallel_for(n, phase_worker, &ctx, detect_phase_workers());
     } else if (n == 1u) {
         rows[0] = scan_repo_dir(paths.items[0], labels.items[0], clang, max_files, timeout_ms);
     }
@@ -2265,6 +2283,7 @@ int aud_cmd_phase(int argc, char **argv) {
         aud_jobj_set(to, "rho_ir", aud_jdbl(fs->rho_ir));
         aud_jobj_set(to, "betti1", aud_jint((int64_t)fs->betti1));
         aud_jobj_set(to, "gauss_solved", aud_jbool(fs->gauss_solved));
+        aud_jobj_set(to, "provenance", aud_jstr(fs->gauss_solved ? "f2_gauss_exact" : "llvm_z3_exact"));
         aud_jobj_set(to, "z3_conflicts", aud_jint((int64_t)fs->z3_conflicts));
         aud_jobj_set(to, "alg_conflicts", aud_jint((int64_t)fs->alg_conflicts));
         aud_jobj_set(to, "z3_decisions", aud_jint((int64_t)fs->z3_decisions));

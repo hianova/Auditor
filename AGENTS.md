@@ -6,7 +6,7 @@
 
 ```sh
 make release   # builds build/auditor (requires clang + libz3)
-make verify    # runs `bug csrc --check-nsw --strict` + pure-C17 tests (11/11)
+make verify    # runs `bug csrc --check-nsw --strict` + pure-C17 tests (12/12)
 make setup     # installs build/auditor -> ~/.local/bin/auditor
 ```
 
@@ -23,6 +23,7 @@ make setup     # installs build/auditor -> ~/.local/bin/auditor
 | Detect AI-slop / α-renamed code clones | `auditor mdl src/ --intra --strict` |
 | Temporal Git history MDL, dead blobs & buried orphans | `auditor mdl --history . --top-orphans 10` |
 | Compression-to-NP phase scan (IR α-MDL, carry-aware MC, F₂-Gauss vs Z3) | `auditor phase [dir] [--root <dir>] --out-md report.md` |
+| Native stdio JSON-RPC 2.0 MCP server (paginated tools & provenance) | `auditor mcp` |
 | Multi-repo sibling aggregation | `auditor fleet <dir1> <dir2> --mdl --with-intra --strict` |
 
 ## Agent Verification Rules
