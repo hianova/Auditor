@@ -63,9 +63,19 @@ auditor mdl --group --alpha --lang c file_a.c file_b.c
 auditor mdl --history . --top-orphans 10 --out-json /tmp/mdl_history.json --out-md /tmp/mdl_history.md
 ```
 
+### Compression-to-NP Phase Transition Scan
+
+```sh
+# Single directory (carry-aware MC, stripped/IR α-MDL, F₂-Gauss vs Z3 QF_BV blindspot separation)
+auditor phase src/ --out-md /tmp/phase.md --out-json /tmp/phase.json
+
+# Multi-repo empirical sweep
+auditor phase --root /path/to/repos --max-files 40 --timeout-ms 35 --out-md /tmp/phase_sweep.md --out-json /tmp/phase_sweep.json
+```
+
 ## 3. Machine-Readable Output
 
-All core subcommands support `--out-json <path>` (and `--out-md <path>` for `mdl` / `mdl --history`). Prefer `--strict` in automated fix loops and stop only when exit status is `0`.
+All core subcommands support `--out-json <path>` (and `--out-md <path>` for `mdl`, `mdl --history`, and `phase`). Prefer `--strict` in automated fix loops and stop only when exit status is `0`.
 
 ## 4. Common Failure Triage
 

@@ -928,28 +928,38 @@ static void test_phase_transition(void) {
         "    x ^= x << 17;\n"
         "    return x;\n"
         "}\n";
+    const char *carry_src =
+        "#include <stdint.h>\n"
+        "uint64_t time_ms_carry(uint64_t s, uint64_t ns) {\n"
+        "    return s * 1000u + ns / 1000000u;\n"
+        "}\n";
 
     AudJson *jl = aud_phase_analyze_buf(linear_src, "linear_affine.c", 100u);
     AudJson *jm = aud_phase_analyze_buf(mask_src, "mask_only.c", 100u);
     AudJson *jx = aud_phase_analyze_buf(xorshift_src, "xorshift64_f2.c", 100u);
+    AudJson *jc = aud_phase_analyze_buf(carry_src, "time_ms_carry.c", 100u);
     AudJson *jn = aud_phase_analyze_buf(nonlinear_src, "ascon_sbox_nl.c", 100u);
-    assert(jl != NULL && jm != NULL && jx != NULL && jn != NULL);
+    assert(jl != NULL && jm != NULL && jx != NULL && jc != NULL && jn != NULL);
     assert(aud_jobj_int(jl, "llvm_compiled", 0) == 1);
     assert(aud_jobj_int(jm, "llvm_compiled", 0) == 1);
     assert(aud_jobj_int(jx, "llvm_compiled", 0) == 1);
+    assert(aud_jobj_int(jc, "llvm_compiled", 0) == 1);
     assert(aud_jobj_int(jn, "llvm_compiled", 0) == 1);
 
     AudJson *jml = aud_jobj_get(jl, "mu");
     AudJson *jmm = aud_jobj_get(jm, "mu");
     AudJson *jmx = aud_jobj_get(jx, "mu");
+    AudJson *jmac = aud_jobj_get(jc, "mu_alg");
     AudJson *jmn = aud_jobj_get(jn, "mu");
     assert(jml && jml->kind == AUD_JSON_DBL);
     assert(jmm && jmm->kind == AUD_JSON_DBL);
     assert(jmx && jmx->kind == AUD_JSON_DBL);
+    assert(jmac && jmac->kind == AUD_JSON_DBL);
     assert(jmn && jmn->kind == AUD_JSON_DBL);
     double mu_lin = jml->u.dval;
     double mu_mask = jmm->u.dval;
     double mu_xs = jmx->u.dval;
+    double mu_alg_carry = jmac->u.dval;
     double mu_nl = jmn->u.dval;
     assert(mu_lin < 0.10);
     assert(mu_mask == 0.0);
@@ -959,21 +969,26 @@ static void test_phase_transition(void) {
     assert(aud_jobj_int(jx, "gauss_solved", 0) == 1);
     assert(aud_jobj_int(jx, "alg_conflicts", 0) == 0);
     assert(aud_jobj_int(jx, "z3_conflicts", 0) > 0);
+    assert(aud_jobj_int(jc, "alg_nl_ops", 0) >= 2);
+    assert(mu_alg_carry > 0.0);
     assert(mu_nl > mu_lin);
     assert(mu_nl >= 0.30);
 
     const char *cl = aud_jobj_str(jl, "phase_class", "");
     const char *cm = aud_jobj_str(jm, "phase_class", "");
     const char *cx = aud_jobj_str(jx, "phase_class", "");
+    const char *cc = aud_jobj_str(jc, "phase_class", "");
     const char *cn = aud_jobj_str(jn, "phase_class", "");
     assert(strcmp(cl, "LINEAR_POD") == 0);
     assert(strcmp(cm, "LINEAR_POD") == 0);
     assert(strcmp(cx, "LINEAR_POD") == 0);
+    assert(strcmp(cc, "LINEAR_POD") != 0);
     assert(strcmp(cn, "NONLINEAR_NP") == 0);
     assert(strcmp(cl, cn) != 0);
     aud_jfree(jl);
     aud_jfree(jm);
     aud_jfree(jx);
+    aud_jfree(jc);
     aud_jfree(jn);
 
     /* 2. Synthetic H^1 != 0 frustrated 3-cycle plant: locally SAT, globally UNSAT */

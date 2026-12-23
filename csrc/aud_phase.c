@@ -45,6 +45,7 @@ typedef struct {
     uint64_t nonlinear_ops;
     double mu;
     double mu_alg;
+    double rho_ir;
     uint64_t betti1;
     uint64_t z3_conflicts;
     uint64_t alg_conflicts;
@@ -184,6 +185,47 @@ static void compute_alpha_mdl_batch(const uint8_t *const *bufs, const size_t *le
     for (size_t i = 0u; i < n; i++) free(owned_names[i]);
     free(owned_names);
     free(names);
+}
+
+static char *strip_c_for_mdl_copy(const char *src, size_t src_len, size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (!src || src_len == 0u) return NULL;
+    char *stripped = aud_strip_c_comments_and_strings(src, false);
+    if (stripped) {
+        size_t slen = strlen(stripped);
+        if (slen > 0u) {
+            if (out_len) *out_len = slen;
+            return stripped;
+        }
+        free(stripped);
+    }
+    char *dup = aud_xstrdup(src);
+    if (out_len) *out_len = strlen(dup);
+    return dup;
+}
+
+static double compute_fn_ir_rho(const AudLlvmFunc *fn) {
+    if (!fn || fn->nblocks == 0u) return 0.0;
+    AudStr sb;
+    aud_sb_init(&sb);
+    for (size_t bi = 0u; bi < fn->nblocks; bi++) {
+        const AudLlvmBlock *blk = &fn->blocks[bi];
+        for (size_t ii = 0u; ii < blk->insts.len; ii++) {
+            aud_sb_printf(&sb, "%s\n", blk->insts.items[ii]);
+        }
+    }
+    char *ir_txt = aud_sb_take(&sb);
+    if (!ir_txt || !ir_txt[0]) {
+        free(ir_txt);
+        return 0.0;
+    }
+    const uint8_t *ptrs[1] = { (const uint8_t *)ir_txt };
+    size_t lens[1] = { strlen(ir_txt) };
+    uint64_t rb = 0u, fb = 0u;
+    double rho = 0.0;
+    compute_alpha_mdl_batch(ptrs, lens, 1u, &rb, &fb, &rho);
+    free(ir_txt);
+    return rho;
 }
 
 /* ---- LLVM IR Helpers ---- */
@@ -454,13 +496,6 @@ static bool binop_both_nonconst(const char *rhs) {
     char t1[64] = {0}, t2[64] = {0};
     if (!parse_binop_operands(rhs, &w, t1, sizeof(t1), t2, sizeof(t2))) return true;
     return !is_ir_const_token(t1) && !is_ir_const_token(t2);
-}
-
-static bool binop_rhs_is_const(const char *rhs) {
-    unsigned w = 0u;
-    char t1[64] = {0}, t2[64] = {0};
-    if (!parse_binop_operands(rhs, &w, t1, sizeof(t1), t2, sizeof(t2))) return false;
-    return is_ir_const_token(t2);
 }
 
 /* ---- Pure-C17 F2 Affine Basis Propagator & Gaussian Elimination Oracle ---- */
@@ -1007,23 +1042,19 @@ static void analyze_llvm_module(const AudLlvmModule *mod, const char *repo_label
                     } else {
                         fn_lin++;
                     }
-                } else if (strcmp(op, "and") == 0 || strcmp(op, "or") == 0 ||
-                           strcmp(op, "mul") == 0) {
+                } else if (strcmp(op, "and") == 0 || strcmp(op, "or") == 0) {
                     if (binop_both_nonconst(rhs)) {
                         fn_alg_nl++;
                     } else {
-                        /* Constant bitmask or constant scalar multiply: MC=0 linear/projection */
+                        /* True carry-free F2 constant bitmask: MC=0 linear projection */
                         fn_lin++;
                         fn_mask++;
                     }
-                } else if (strcmp(op, "udiv") == 0 || strcmp(op, "sdiv") == 0 ||
-                           strcmp(op, "urem") == 0 || strcmp(op, "srem") == 0) {
-                    if (binop_rhs_is_const(rhs)) {
-                        fn_lin++;
-                        fn_mask++;
-                    } else {
-                        fn_alg_nl++;
-                    }
+                } else if (strcmp(op, "mul") == 0 || strcmp(op, "udiv") == 0 ||
+                           strcmp(op, "sdiv") == 0 || strcmp(op, "urem") == 0 ||
+                           strcmp(op, "srem") == 0) {
+                    /* Carry-propagating arithmetic couples bits over F2 (even with non-pow2 constants) */
+                    fn_alg_nl++;
                 } else if (strcmp(op, "icmp") == 0 || strcmp(op, "select") == 0 ||
                            strcmp(op, "switch") == 0) {
                     fn_ctrl_nl++;
@@ -1091,6 +1122,7 @@ static void analyze_llvm_module(const AudLlvmModule *mod, const char *repo_label
                 fs.nonlinear_ops = cand->nl_ops;
                 fs.mu = cand->mu;
                 fs.mu_alg = cand->mu_alg;
+                fs.rho_ir = compute_fn_ir_rho(cand->fn);
                 fs.betti1 = cand->betti1;
                 fs.z3_conflicts = fconf;
                 fs.alg_conflicts = falg;
@@ -1266,10 +1298,15 @@ AudJson *aud_phase_analyze_buf(const char *src, const char *display_name, unsign
     r.files_scanned = 1u;
 
     size_t len = src ? strlen(src) : 0u;
-    const uint8_t *bufs[1] = { (const uint8_t *)(src ? src : "") };
-    size_t lens[1] = { len };
     if (len > 0u) {
-        compute_alpha_mdl_batch(bufs, lens, 1u, &r.raw_bytes, &r.pod_floor_bytes, &r.rho_alpha);
+        size_t slen = 0u;
+        char *clean = strip_c_for_mdl_copy(src, len, &slen);
+        if (clean && slen > 0u) {
+            const uint8_t *bufs[1] = { (const uint8_t *)clean };
+            size_t lens[1] = { slen };
+            compute_alpha_mdl_batch(bufs, lens, 1u, &r.raw_bytes, &r.pod_floor_bytes, &r.rho_alpha);
+        }
+        free(clean);
     }
 
     char tmp_c[128], tmp_ll[128];
@@ -1515,14 +1552,19 @@ static PhaseRow scan_repo_dir(const char *repo_path, const char *label, const ch
             continue;
         }
         r.files_scanned++;
+        char *mdl_clean = NULL;
+        size_t mdl_len = 0u;
         if (flen > 0u && flen <= AUD_MAX_SOURCE_BYTES) {
-            owned_bufs[nbuf] = raw;
-            bufs[nbuf] = (const uint8_t *)raw;
-            lens[nbuf] = flen;
-            nbuf++;
-        } else {
-            free(raw);
-            raw = NULL;
+            mdl_clean = strip_c_for_mdl_copy(raw, flen, &mdl_len);
+            if (mdl_clean && mdl_len > 0u) {
+                owned_bufs[nbuf] = mdl_clean;
+                bufs[nbuf] = (const uint8_t *)mdl_clean;
+                lens[nbuf] = mdl_len;
+                nbuf++;
+            } else {
+                free(mdl_clean);
+                mdl_clean = NULL;
+            }
         }
 
         IrStats file_st;
@@ -1554,7 +1596,7 @@ static PhaseRow scan_repo_dir(const char *repo_path, const char *label, const ch
             }
         }
         if (!compiled) {
-            if (raw) analyze_c_ast_fallback(raw, &file_st);
+            analyze_c_ast_fallback(raw, &file_st);
             r.ast_fallback++;
         }
         st.linear_ops += file_st.linear_ops;
@@ -1575,7 +1617,7 @@ static PhaseRow scan_repo_dir(const char *repo_path, const char *label, const ch
 
         PhaseRow tmp_tu;
         memset(&tmp_tu, 0, sizeof(tmp_tu));
-        tmp_tu.raw_bytes = (uint64_t)flen;
+        tmp_tu.raw_bytes = (uint64_t)(mdl_len > 0u ? mdl_len : flen);
         tmp_tu.linear_ops = file_st.linear_ops;
         tmp_tu.nonlinear_ops = file_st.nonlinear_ops;
         tmp_tu.total_ops = file_st.linear_ops + file_st.nonlinear_ops;
@@ -1587,12 +1629,13 @@ static PhaseRow scan_repo_dir(const char *repo_path, const char *label, const ch
         set_phase_class(&tmp_tu);
 
         double tu_rho = 0.0;
-        if (raw && flen > 0u && flen <= AUD_MAX_SOURCE_BYTES) {
-            const uint8_t *fb_ptrs[1] = { (const uint8_t *)raw };
-            size_t fb_lens[1] = { flen };
+        if (mdl_clean && mdl_len > 0u) {
+            const uint8_t *fb_ptrs[1] = { (const uint8_t *)mdl_clean };
+            size_t fb_lens[1] = { mdl_len };
             uint64_t fr = 0u, ff = 0u;
             compute_alpha_mdl_batch(fb_ptrs, fb_lens, 1u, &fr, &ff, &tu_rho);
         }
+        free(raw);
         TuSample ts;
         memset(&ts, 0, sizeof(ts));
         ts.rho_alpha = tu_rho;
@@ -1667,6 +1710,7 @@ typedef struct {
     size_t count;
     double sum_mu;
     double sum_mu_alg;
+    double sum_rho_ir;
     double sum_betti1;
     double sum_alg_conf;
     size_t pos_alg_conf;
@@ -1700,6 +1744,8 @@ static char *render_phase_md(const char *title, const PhaseRow *rows, size_t n,
                              bool fn_algnl_ok, double fn_algnl_r,
                              bool fn_mb_ok, double fn_mb_r,
                              bool fn_nl_ok, double fn_nl_r,
+                             bool fn_ir_mu_ok, double fn_ir_mu_r,
+                             bool fn_ir_mua_ok, double fn_ir_mua_r,
                              const AudJson *h1_j, double elapsed_ms) {
     AudStr sb;
     aud_sb_init(&sb);
@@ -1726,17 +1772,18 @@ static char *render_phase_md(const char *title, const PhaseRow *rows, size_t n,
 
     aud_sb_printf(&sb, "# %s\n\n", title);
     aud_sb_printf(&sb,
-                  "Generated by `auditor phase` v3 (Auditor v%s, pure C17, F2-Gauss debiased + stratified Z3 `QF_BV`) in `%.1f ms`.\n\n"
+                  "Generated by `auditor phase` v4 (Auditor v%s, pure C17, carry-aware MC + stripped/IR a-MDL + F2-Gauss) in `%.1f ms`.\n\n"
                   "## 1. Metric Definitions & Phase Thresholds\n\n"
-                  "- **Stage 1→2 (`rho_alpha`, `POD_FLOOR`)**: Reuses `aud_mdl.c` (`aud_mdl_audit_mem`) "
-                  "α-canonicalized LZ77+KT bit-cost estimator. `POD_FLOOR = fast_mdl_bytes`, "
-                  "`rho_alpha = clamp(fast_mdl_bytes / raw_bytes, 0, 1)`.\n"
+                  "- **Stage 1→2 (`rho_alpha`, `rho_ir`, `POD_FLOOR`)**: Reuses `aud_mdl.c` (`aud_mdl_audit_mem`) "
+                  "α-canonicalized LZ77+KT bit-cost estimator on **comment/string-stripped C source** (`rho_alpha`, "
+                  "removing license/doc-comment noise) and per-function **raw LLVM IR text** (`rho_ir`).\n"
                   "- **Stage 2→3 (`mu`, `mu_alg`, `mask_ops`, `betti1`)**: LLVM IR (`-O1`) separates "
-                  "`MC=0` linear/mask ops (`xor`, `add`, `sub`, constant shifts, constant-index `getelementptr`, "
-                  "constant-operand `and`/`or`/`mul`/`div`/`rem` tracked in `Mask Ops`), "
-                  "`alg_nl_ops` (true multiplicative gates: non-const `and`/`or`/`mul`, non-const divisor `div`/`rem`, "
-                  "dynamic shifts, dynamic table `load`), and `ctrl_nl_ops` (`icmp`, `select`, `switch`, conditional `br i1`, "
-                  "dynamic `getelementptr`). `nonlinear_ops = alg_nl_ops + ctrl_nl_ops`, `mu = nonlinear_ops / total_ops`, "
+                  "`MC=0` carry-free linear/mask ops (`xor`, `add`, `sub`, constant shifts, constant-index `getelementptr`, "
+                  "**constant-operand `and`/`or` only** tracked in `Mask Ops`), "
+                  "`alg_nl_ops` (carry-propagating or cross-variable nonlinear ops: non-const `and`/`or`, "
+                  "**all surviving `mul`/`udiv`/`sdiv`/`urem`/`srem`**, dynamic shifts, dynamic table `load`), "
+                  "and `ctrl_nl_ops` (`icmp`, `select`, `switch`, conditional `br i1`, dynamic `getelementptr`). "
+                  "`nonlinear_ops = alg_nl_ops + ctrl_nl_ops`, `mu = nonlinear_ops / total_ops`, "
                   "`mu_alg = alg_nl_ops / total_ops`, `betti1 = sum(max(0, |E| - |V| + C))`.\n"
                   "- **Stage 3 (F2-Gauss Oracle + Z3 `QF_BV`)**: Every probed function runs both bounded Z3 `QF_BV` "
                   "(yielding raw `cdcl_conflicts`) and an exact 64-bit F2 affine Gaussian elimination oracle "
@@ -1830,18 +1877,19 @@ static char *render_phase_md(const char *title, const PhaseRow *rows, size_t n,
 
     aud_sb_printf(&sb,
                   "\n## 4. Function-Level Phase Distribution (Debiased `alg_conflicts`)\n\n"
-                  "| Phase Class | Functions | Share | Mean `mu` | Mean `mu_alg` | Mean `betti1` | Mean Alg Conf | `%% w/ Alg Conf > 0` |\n"
-                  "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+                  "| Phase Class | Functions | Share | Mean `mu` | Mean `mu_alg` | Mean `rho_ir` | Mean `betti1` | Mean Alg Conf | `%% w/ Alg Conf > 0` |\n"
+                  "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     for (size_t k = 0u; k < 3u; k++) {
         const FnClassAgg *a = &fagg[k];
         double pct = (n_all_fns > 0u) ? (100.0 * (double)a->count / (double)n_all_fns) : 0.0;
         double mm = (a->count > 0u) ? (a->sum_mu / (double)a->count) : 0.0;
         double mma = (a->count > 0u) ? (a->sum_mu_alg / (double)a->count) : 0.0;
+        double mri = (a->count > 0u) ? (a->sum_rho_ir / (double)a->count) : 0.0;
         double mb = (a->count > 0u) ? (a->sum_betti1 / (double)a->count) : 0.0;
         double mc = (a->count > 0u) ? (a->sum_alg_conf / (double)a->count) : 0.0;
         double pc = (a->count > 0u) ? (100.0 * (double)a->pos_alg_conf / (double)a->count) : 0.0;
-        aud_sb_printf(&sb, "| `%s` | %zu | %.1f%% | %.3f | %.3f | %.2f | %.2f | %.1f%% |\n",
-                      a->cls, a->count, pct, mm, mma, mb, mc, pc);
+        aud_sb_printf(&sb, "| `%s` | %zu | %.1f%% | %.3f | %.3f | %.3f | %.2f | %.2f | %.1f%% |\n",
+                      a->cls, a->count, pct, mm, mma, mri, mb, mc, pc);
     }
 
     aud_sb_printf(&sb,
@@ -1881,6 +1929,10 @@ static char *render_phase_md(const char *title, const PhaseRow *rows, size_t n,
                   n_all_fns, fn_algnl_r, interpret_spearman(fn_algnl_ok, fn_algnl_r, true));
     aud_sb_printf(&sb, "| `r_s(mu * (betti1 + 1), alg_conflicts)` | **Function-level** (debiased) | %zu | %.4f | `+` | **%s** |\n",
                   n_all_fns, fn_mb_r, interpret_spearman(fn_mb_ok, fn_mb_r, true));
+    aud_sb_printf(&sb, "| `r_s(mu, rho_ir)` | **Function-level** (LLVM IR a-MDL) | %zu | %.4f | `+` (higher entropy) | **%s** |\n",
+                  n_all_fns, fn_ir_mu_r, interpret_spearman(fn_ir_mu_ok, fn_ir_mu_r, true));
+    aud_sb_printf(&sb, "| `r_s(mu_alg, rho_ir)` | **Function-level** (LLVM IR a-MDL) | %zu | %.4f | `+` (higher entropy) | **%s** |\n",
+                  n_all_fns, fn_ir_mua_r, interpret_spearman(fn_ir_mua_ok, fn_ir_mua_r, true));
     aud_sb_printf(&sb, "| `r_s(nl_ops, alg_conflicts)` | **Function-level** (debiased) | %zu | %.4f | `+` | **%s** |\n",
                   n_all_fns, fn_nl_r, interpret_spearman(fn_nl_ok, fn_nl_r, true));
     aud_sb_printf(&sb, "| `r_s(mu * betti1, z3_conflicts)` | All C/H repos | %zu | %.4f | `+` | **%s** |\n",
@@ -2094,14 +2146,15 @@ int aud_cmd_phase(int argc, char **argv) {
     const FnSample **all_fns = aud_xcalloc(tot_fns ? tot_fns : 1u, sizeof(const FnSample *));
     double *fn_mu_arr = aud_xcalloc(tot_fns ? tot_fns : 1u, sizeof(double));
     double *fn_mua_arr = aud_xcalloc(tot_fns ? tot_fns : 1u, sizeof(double));
+    double *fn_rhoir_arr = aud_xcalloc(tot_fns ? tot_fns : 1u, sizeof(double));
     double *fn_algnl_arr = aud_xcalloc(tot_fns ? tot_fns : 1u, sizeof(double));
     double *fn_mb_arr = aud_xcalloc(tot_fns ? tot_fns : 1u, sizeof(double));
     double *fn_nl_arr = aud_xcalloc(tot_fns ? tot_fns : 1u, sizeof(double));
     double *fn_algz_arr = aud_xcalloc(tot_fns ? tot_fns : 1u, sizeof(double));
     FnClassAgg fagg[3] = {
-        { "LINEAR_POD", 0u, 0.0, 0.0, 0.0, 0.0, 0u },
-        { "TRANSITIONAL", 0u, 0.0, 0.0, 0.0, 0.0, 0u },
-        { "NONLINEAR_NP", 0u, 0.0, 0.0, 0.0, 0.0, 0u }
+        { "LINEAR_POD", 0u, 0.0, 0.0, 0.0, 0.0, 0.0, 0u },
+        { "TRANSITIONAL", 0u, 0.0, 0.0, 0.0, 0.0, 0.0, 0u },
+        { "NONLINEAR_NP", 0u, 0.0, 0.0, 0.0, 0.0, 0.0, 0u }
     };
     uint64_t tot_gauss = 0u, tot_blind = 0u, tot_alg_conf = 0u;
     size_t n_all_fns = 0u;
@@ -2115,6 +2168,7 @@ int aud_cmd_phase(int argc, char **argv) {
             all_fns[n_all_fns] = fs;
             fn_mu_arr[n_all_fns] = fs->mu;
             fn_mua_arr[n_all_fns] = fs->mu_alg;
+            fn_rhoir_arr[n_all_fns] = fs->rho_ir;
             fn_algnl_arr[n_all_fns] = (double)fs->alg_nl_ops;
             fn_mb_arr[n_all_fns] = fs->mu * (double)(fs->betti1 + 1u);
             fn_nl_arr[n_all_fns] = (double)fs->nonlinear_ops;
@@ -2126,6 +2180,7 @@ int aud_cmd_phase(int argc, char **argv) {
             fagg[ci].count++;
             fagg[ci].sum_mu += fs->mu;
             fagg[ci].sum_mu_alg += fs->mu_alg;
+            fagg[ci].sum_rho_ir += fs->rho_ir;
             fagg[ci].sum_betti1 += (double)fs->betti1;
             fagg[ci].sum_alg_conf += (double)fs->alg_conflicts;
             if (fs->alg_conflicts > 0u) fagg[ci].pos_alg_conf++;
@@ -2133,17 +2188,20 @@ int aud_cmd_phase(int argc, char **argv) {
     }
     if (n_all_fns > 1u) qsort(all_fns, n_all_fns, sizeof(const FnSample *), cmp_fn_sample_conf_desc);
     double fn_mu_r = 0.0, fn_mua_r = 0.0, fn_algnl_r = 0.0, fn_mb_r = 0.0, fn_nl_r = 0.0;
+    double fn_ir_mu_r = 0.0, fn_ir_mua_r = 0.0;
     bool ok_fn_mu = spearman_rho(fn_mu_arr, fn_algz_arr, n_all_fns, &fn_mu_r);
     bool ok_fn_mua = spearman_rho(fn_mua_arr, fn_algz_arr, n_all_fns, &fn_mua_r);
     bool ok_fn_algnl = spearman_rho(fn_algnl_arr, fn_algz_arr, n_all_fns, &fn_algnl_r);
     bool ok_fn_mb = spearman_rho(fn_mb_arr, fn_algz_arr, n_all_fns, &fn_mb_r);
     bool ok_fn_nl = spearman_rho(fn_nl_arr, fn_algz_arr, n_all_fns, &fn_nl_r);
+    bool ok_fn_ir_mu = spearman_rho(fn_mu_arr, fn_rhoir_arr, n_all_fns, &fn_ir_mu_r);
+    bool ok_fn_ir_mua = spearman_rho(fn_mua_arr, fn_rhoir_arr, n_all_fns, &fn_ir_mua_r);
 
     AudJson *h1_j = aud_phase_check_h1_cycle3(timeout_ms);
     double elapsed_ms = aud_now_ms() - t0;
 
     AudJson *root_j = aud_jobj();
-    aud_jobj_set(root_j, "schema", aud_jstr("auditor.phase.v3"));
+    aud_jobj_set(root_j, "schema", aud_jstr("auditor.phase.v4"));
     aud_jobj_set(root_j, "repos_scanned", aud_jint((int64_t)n));
     aud_jobj_set(root_j, "files_scanned", aud_jint((int64_t)total_files));
     aud_jobj_set(root_j, "llvm_compiled", aud_jint((int64_t)total_llvm));
@@ -2171,6 +2229,10 @@ int aud_cmd_phase(int argc, char **argv) {
     aud_jobj_set(fn_j, "r_s_mu_betti1p1_vs_alg_conflicts_verdict", aud_jstr(interpret_spearman(ok_fn_mb, fn_mb_r, true)));
     aud_jobj_set(fn_j, "r_s_nl_ops_vs_alg_conflicts", aud_jdbl(fn_nl_r));
     aud_jobj_set(fn_j, "r_s_nl_ops_vs_alg_conflicts_verdict", aud_jstr(interpret_spearman(ok_fn_nl, fn_nl_r, true)));
+    aud_jobj_set(fn_j, "r_s_mu_vs_rho_ir", aud_jdbl(fn_ir_mu_r));
+    aud_jobj_set(fn_j, "r_s_mu_vs_rho_ir_verdict", aud_jstr(interpret_spearman(ok_fn_ir_mu, fn_ir_mu_r, true)));
+    aud_jobj_set(fn_j, "r_s_mu_alg_vs_rho_ir", aud_jdbl(fn_ir_mua_r));
+    aud_jobj_set(fn_j, "r_s_mu_alg_vs_rho_ir_verdict", aud_jstr(interpret_spearman(ok_fn_ir_mua, fn_ir_mua_r, true)));
     AudJson *fcls_arr = aud_jarr();
     for (size_t k = 0u; k < 3u; k++) {
         const FnClassAgg *a = &fagg[k];
@@ -2179,6 +2241,7 @@ int aud_cmd_phase(int argc, char **argv) {
         aud_jobj_set(co, "count", aud_jint((int64_t)a->count));
         aud_jobj_set(co, "mean_mu", aud_jdbl(a->count ? (a->sum_mu / (double)a->count) : 0.0));
         aud_jobj_set(co, "mean_mu_alg", aud_jdbl(a->count ? (a->sum_mu_alg / (double)a->count) : 0.0));
+        aud_jobj_set(co, "mean_rho_ir", aud_jdbl(a->count ? (a->sum_rho_ir / (double)a->count) : 0.0));
         aud_jobj_set(co, "mean_betti1", aud_jdbl(a->count ? (a->sum_betti1 / (double)a->count) : 0.0));
         aud_jobj_set(co, "mean_alg_conflicts", aud_jdbl(a->count ? (a->sum_alg_conf / (double)a->count) : 0.0));
         aud_jobj_set(co, "pct_pos_alg_conflicts", aud_jdbl(a->count ? (100.0 * (double)a->pos_alg_conf / (double)a->count) : 0.0));
@@ -2199,6 +2262,7 @@ int aud_cmd_phase(int argc, char **argv) {
         aud_jobj_set(to, "nonlinear_ops", aud_jint((int64_t)fs->nonlinear_ops));
         aud_jobj_set(to, "mu", aud_jdbl(fs->mu));
         aud_jobj_set(to, "mu_alg", aud_jdbl(fs->mu_alg));
+        aud_jobj_set(to, "rho_ir", aud_jdbl(fs->rho_ir));
         aud_jobj_set(to, "betti1", aud_jint((int64_t)fs->betti1));
         aud_jobj_set(to, "gauss_solved", aud_jbool(fs->gauss_solved));
         aud_jobj_set(to, "z3_conflicts", aud_jint((int64_t)fs->z3_conflicts));
@@ -2240,7 +2304,7 @@ int aud_cmd_phase(int argc, char **argv) {
         }
     }
     if (out_md && *out_md) {
-        char *md = render_phase_md("Nature Compression-to-NP Phase Scan Report (F2-Gauss Debiased v3)", rows, n,
+        char *md = render_phase_md("Nature Compression-to-NP Phase Scan Report (Carry-Aware + IR a-MDL v4)", rows, n,
                                    ok_r1, r_mb_z3, n_all,
                                    ok_r2, r_mu_rho, n_all,
                                    ok_r1z, r_mb_z3_sub, n_z,
@@ -2253,6 +2317,8 @@ int aud_cmd_phase(int argc, char **argv) {
                                    ok_fn_algnl, fn_algnl_r,
                                    ok_fn_mb, fn_mb_r,
                                    ok_fn_nl, fn_nl_r,
+                                   ok_fn_ir_mu, fn_ir_mu_r,
+                                   ok_fn_ir_mua, fn_ir_mua_r,
                                    h1_j, elapsed_ms);
         if (md) {
             aud_write_file(out_md, md, strlen(md));
@@ -2282,6 +2348,10 @@ int aud_cmd_phase(int argc, char **argv) {
                fn_mua_r, interpret_spearman(ok_fn_mua, fn_mua_r, true),
                fn_algnl_r, interpret_spearman(ok_fn_algnl, fn_algnl_r, true),
                fn_mb_r, interpret_spearman(ok_fn_mb, fn_mb_r, true));
+        printf("  [FN IR a-MDL n=%zu] r_s(mu, rho_ir)=%.4f (%s) | r_s(mu_alg, rho_ir)=%.4f (%s)\n",
+               n_all_fns,
+               fn_ir_mu_r, interpret_spearman(ok_fn_ir_mu, fn_ir_mu_r, true),
+               fn_ir_mua_r, interpret_spearman(ok_fn_ir_mua, fn_ir_mua_r, true));
         printf("  [FN classes] LINEAR_POD=%zu TRANSITIONAL=%zu NONLINEAR_NP=%zu\n",
                fagg[0].count, fagg[1].count, fagg[2].count);
         printf("  r_s(mu*betti1, z3_conflicts) [repos n=%zu] = %.4f (%s)\n",
@@ -2308,7 +2378,7 @@ int aud_cmd_phase(int argc, char **argv) {
     }
     free(rows);
     free(all_fns);
-    free(fn_mu_arr); free(fn_mua_arr); free(fn_algnl_arr);
+    free(fn_mu_arr); free(fn_mua_arr); free(fn_rhoir_arr); free(fn_algnl_arr);
     free(fn_mb_arr); free(fn_nl_arr); free(fn_algz_arr);
     free(mb_all); free(z3_all); free(mu_all); free(rho_all);
     free(mb_z); free(z3_z);
