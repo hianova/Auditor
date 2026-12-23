@@ -877,11 +877,115 @@ static void test_cli(const char *tmp) {
     assert(strstr(out.data, "auditor wasm") != NULL);
     aud_sb_free(&out); aud_sb_free(&err);
 
+    const char *p_argv[] = {"./build/auditor", "phase", "--help", NULL};
+    assert(aud_exec(p_argv, NULL, &out, &err, &rc) && rc == 0);
+    assert(strstr(out.data, "auditor phase") != NULL);
+    aud_sb_free(&out); aud_sb_free(&err);
+
     const char *old_argv[] = {"./build/auditor", "flow", ".", NULL};
     assert(aud_exec(old_argv, NULL, &out, &err, &rc) && rc == 2);
     aud_sb_free(&out); aud_sb_free(&err);
 
     printf("  [PASS] cli\n");
+}
+
+static void test_phase_transition(void) {
+    /* 1. Ablation control: pure F2 XOR/shift (MC=0) vs nonlinear Ascon-like AND/S-Box (MC>=1) */
+    const char *linear_src =
+        "#include <stdint.h>\n"
+        "uint64_t linear_f2(uint64_t a, uint64_t b, uint64_t c) {\n"
+        "    uint64_t x = a ^ b;\n"
+        "    x = x ^ c;\n"
+        "    x = x ^ (a >> 7);\n"
+        "    x = x ^ (b << 13);\n"
+        "    return x ^ (c >> 3);\n"
+        "}\n";
+    const char *nonlinear_src =
+        "#include <stdint.h>\n"
+        "uint64_t ascon_sbox_nl(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x4) {\n"
+        "    uint64_t t0 = (~x0) & x1;\n"
+        "    uint64_t t1 = (~x1) & x2;\n"
+        "    uint64_t t2 = (~x2) & x3;\n"
+        "    uint64_t t3 = (~x3) & x4;\n"
+        "    uint64_t t4 = (~x4) & x0;\n"
+        "    uint64_t m0 = (t0 | t2) & (t1 | t3);\n"
+        "    uint64_t m1 = (t3 & t4) | (x0 * x2);\n"
+        "    uint64_t m2 = (m0 & m1) | (x1 * x3);\n"
+        "    uint64_t m3 = (m1 & x4) | (m2 & x0);\n"
+        "    return m0 | m1 | m2 | m3;\n"
+        "}\n";
+
+    const char *mask_src =
+        "#include <stdint.h>\n"
+        "uint64_t mask_only(uint64_t x) {\n"
+        "    return ((x & 0xFFu) ^ (x >> 3)) & 0xFFFFu;\n"
+        "}\n";
+    const char *xorshift_src =
+        "#include <stdint.h>\n"
+        "uint64_t xorshift64_f2(uint64_t x) {\n"
+        "    x ^= x << 13;\n"
+        "    x ^= x >> 7;\n"
+        "    x ^= x << 17;\n"
+        "    return x;\n"
+        "}\n";
+
+    AudJson *jl = aud_phase_analyze_buf(linear_src, "linear_affine.c", 100u);
+    AudJson *jm = aud_phase_analyze_buf(mask_src, "mask_only.c", 100u);
+    AudJson *jx = aud_phase_analyze_buf(xorshift_src, "xorshift64_f2.c", 100u);
+    AudJson *jn = aud_phase_analyze_buf(nonlinear_src, "ascon_sbox_nl.c", 100u);
+    assert(jl != NULL && jm != NULL && jx != NULL && jn != NULL);
+    assert(aud_jobj_int(jl, "llvm_compiled", 0) == 1);
+    assert(aud_jobj_int(jm, "llvm_compiled", 0) == 1);
+    assert(aud_jobj_int(jx, "llvm_compiled", 0) == 1);
+    assert(aud_jobj_int(jn, "llvm_compiled", 0) == 1);
+
+    AudJson *jml = aud_jobj_get(jl, "mu");
+    AudJson *jmm = aud_jobj_get(jm, "mu");
+    AudJson *jmx = aud_jobj_get(jx, "mu");
+    AudJson *jmn = aud_jobj_get(jn, "mu");
+    assert(jml && jml->kind == AUD_JSON_DBL);
+    assert(jmm && jmm->kind == AUD_JSON_DBL);
+    assert(jmx && jmx->kind == AUD_JSON_DBL);
+    assert(jmn && jmn->kind == AUD_JSON_DBL);
+    double mu_lin = jml->u.dval;
+    double mu_mask = jmm->u.dval;
+    double mu_xs = jmx->u.dval;
+    double mu_nl = jmn->u.dval;
+    assert(mu_lin < 0.10);
+    assert(mu_mask == 0.0);
+    assert(mu_xs == 0.0);
+    assert(aud_jobj_int(jm, "mask_ops", 0) > 0);
+    assert(aud_jobj_int(jm, "z3_conflicts", 0) == 0);
+    assert(aud_jobj_int(jx, "gauss_solved", 0) == 1);
+    assert(aud_jobj_int(jx, "alg_conflicts", 0) == 0);
+    assert(aud_jobj_int(jx, "z3_conflicts", 0) > 0);
+    assert(mu_nl > mu_lin);
+    assert(mu_nl >= 0.30);
+
+    const char *cl = aud_jobj_str(jl, "phase_class", "");
+    const char *cm = aud_jobj_str(jm, "phase_class", "");
+    const char *cx = aud_jobj_str(jx, "phase_class", "");
+    const char *cn = aud_jobj_str(jn, "phase_class", "");
+    assert(strcmp(cl, "LINEAR_POD") == 0);
+    assert(strcmp(cm, "LINEAR_POD") == 0);
+    assert(strcmp(cx, "LINEAR_POD") == 0);
+    assert(strcmp(cn, "NONLINEAR_NP") == 0);
+    assert(strcmp(cl, cn) != 0);
+    aud_jfree(jl);
+    aud_jfree(jm);
+    aud_jfree(jx);
+    aud_jfree(jn);
+
+    /* 2. Synthetic H^1 != 0 frustrated 3-cycle plant: locally SAT, globally UNSAT */
+    AudJson *h1 = aud_phase_check_h1_cycle3(200u);
+    assert(h1 != NULL);
+    assert(aud_jobj_int(h1, "local_edges", 0) == 3);
+    assert(aud_jobj_int(h1, "local_sat_count", 0) == 3);
+    assert(strcmp(aud_jobj_str(h1, "global_status", ""), "UNSAT") == 0);
+    assert(aud_jobj_bool(h1, "h1_obstructed", false) == true);
+    aud_jfree(h1);
+
+    printf("  [PASS] phase_transition\n");
 }
 
 int main(void) {
@@ -898,10 +1002,11 @@ int main(void) {
     test_wasm(tmp);
     test_mdl(tmp);
     test_mdl_history(tmp);
+    test_phase_transition();
     test_scan(tmp);
     test_cli(tmp);
 
     rm_rf(tmp);
-    printf("AUDITOR_C17_TESTS_PASS (10/10)\n");
+    printf("AUDITOR_C17_TESTS_PASS (11/11)\n");
     return 0;
 }

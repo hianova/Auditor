@@ -530,6 +530,11 @@ AudJson *aud_wasm_inspect_buf(const uint8_t *data, size_t len, const char *displ
 AudJson *aud_wasm_inspect_file(const char *path, const AudWasmOpts *opts);
 AudJson *aud_wasm_run(const AudStrVec *paths, const AudWasmOpts *opts);
 AudProofRecord aud_prove_wasm_freestanding(const AudFactBase *fb);
+
+/* ---- Compression-to-NP Phase Transition Scanner (aud_phase.c) ---- */
+AudJson *aud_phase_analyze_buf(const char *src, const char *display_name, unsigned z3_timeout_ms);
+AudJson *aud_phase_check_h1_cycle3(unsigned timeout_ms);
+int aud_cmd_phase(int argc, char **argv);
 #endif
 
 #endif /* AUDITOR_H */
