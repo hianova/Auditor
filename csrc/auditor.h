@@ -554,6 +554,23 @@ AudJson *aud_lean_audit_buf(const char *raw_src, const char *display_path,
 #ifndef AUD_WASM_FREESTANDING
 AudJson *aud_lean_run(const AudStrVec *paths, const AudLeanOpts *opts);
 int aud_cmd_lean(int argc, char **argv);
+
+/* ---- Translation Validation: Pure-Init Lean 4 <-> LLVM SSA (aud_refine.c) ---- */
+typedef struct {
+    const char *c_path;
+    const char *fn_name;
+    const char *spec_path;
+    const char *spec_fn;     /* optional; defaults to fn_name */
+    const char *opt_level;   /* "O1" or "O2" (or "-O1"/"-O2"); default "O2" */
+    const AudStrVec *preconditions;
+    const AudStrVec *extra_includes;
+    const AudStrVec *extra_defines;
+    unsigned timeout_ms;     /* 0 -> default 10000 */
+    unsigned unroll_bound;   /* 0 -> default 16 */
+} AudRefineOpts;
+
+AudJson *aud_refine_run(const AudRefineOpts *opts);
+int aud_cmd_refine(int argc, char **argv);
 #endif
 
 #endif /* AUDITOR_H */

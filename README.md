@@ -14,6 +14,7 @@ Standalone single-binary pure-C17 **100% pure-static** verification suite (`csrc
 6. **`asm` (`csrc/aud_asm.c`)** — Disassembles and audits `.o` object files (`--ring0-gate`, `--pure-gpr`, `--zero-undef`, `--max-stack`, `--check-dups`, `--check-cross-tu`).
 7. **`mdl` (`csrc/aud_mdl.c`)** — Self-contained pure-C17 α-MDL clone detection for C/Lean/Python/JS/TS (`--intra` for single-repo clones), `--group`, and `--history` analysis.
 8. **`fleet`** — Runs `scan` across sibling repos with optional `--mdl`, `--with-intra`, and `--strict`.
+9. **`refine` (`csrc/aud_refine.c`)** — Pure-C17 LLVM SSA (`-O1`/`-O2`) + Z3 `QF_BV` translation-validation verifier checking bit-exact equivalence between compiled C17 kernels and pure-`Init` Lean 4 `def` specs (`--fn`, `--spec`, `--spec-fn`, `--pre`, `--opt O1|O2`, `--timeout-ms`, `--json`, `--strict`).
 
 ## Build & Verify
 

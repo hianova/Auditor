@@ -1267,6 +1267,211 @@ static void test_lean(const char *tmp) {
     printf("  [PASS] lean\n");
 }
 
+static void test_refine(const char *tmp) {
+    char *rdir = aud_path_join(tmp, "refine_test");
+    aud_mkdir_p(rdir);
+
+    const char *c_src =
+        "#include <limits.h>\n"
+        "#include <stdint.h>\n"
+        "\n"
+        "int32_t q16_add_sat(int32_t a, int32_t b) {\n"
+        "    int64_t s = (int64_t)a + (int64_t)b;\n"
+        "    if (s > 0x7FFFFFFFLL) return 0x7FFFFFFF;\n"
+        "    if (s < -0x80000000LL) return (int32_t)(-0x80000000LL);\n"
+        "    return (int32_t)s;\n"
+        "}\n"
+        "\n"
+        "int32_t q16_sub_sat(int32_t a, int32_t b) {\n"
+        "    int64_t s = (int64_t)a - (int64_t)b;\n"
+        "    if (s > 0x7FFFFFFFLL) return 0x7FFFFFFF;\n"
+        "    if (s < -0x80000000LL) return (int32_t)(-0x80000000LL);\n"
+        "    return (int32_t)s;\n"
+        "}\n"
+        "\n"
+        "int64_t ct_min_i64(int64_t a, int64_t b) {\n"
+        "    return a < b ? a : b;\n"
+        "}\n"
+        "\n"
+        "uint64_t ct_max_u64(uint64_t a, uint64_t b) {\n"
+        "    return a > b ? a : b;\n"
+        "}\n"
+        "\n"
+        "int32_t ct_abs_sat_i32(int32_t x) {\n"
+        "    return x < 0 ? (x == INT32_MIN ? INT32_MAX : -x) : x;\n"
+        "}\n"
+        "\n"
+        "uint64_t add_carry_u64(uint64_t a, uint64_t b, uint64_t cin) {\n"
+        "    uint64_t s1 = a + b;\n"
+        "    uint64_t c1 = (s1 < a) ? 1ULL : 0ULL;\n"
+        "    uint64_t s2 = s1 + cin;\n"
+        "    uint64_t c2 = (s2 < s1) ? 1ULL : 0ULL;\n"
+        "    return c1 | c2;\n"
+        "}\n"
+        "\n"
+        "uint64_t div_safe_u64(uint64_t a, uint64_t b) {\n"
+        "    return a / b;\n"
+        "}\n"
+        "\n"
+        "uint64_t popcount_loop_u8(uint64_t x) {\n"
+        "    uint64_t m = x & 0xFFULL;\n"
+        "    uint64_t cnt = 0;\n"
+        "    for (int i = 0; i < 8; i++) {\n"
+        "        cnt += (m >> i) & 1ULL;\n"
+        "    }\n"
+        "    return cnt;\n"
+        "}\n"
+        "\n"
+        "int32_t q16_add_sat_buggy(int32_t a, int32_t b) {\n"
+        "    int64_t s = (int64_t)a + (int64_t)b;\n"
+        "    if (s > 0x7FFFFFFELL) return 0x7FFFFFFE;\n"
+        "    if (s < -0x80000000LL) return (int32_t)(-0x80000000LL);\n"
+        "    return (int32_t)s;\n"
+        "}\n";
+
+    const char *lean_src =
+        "-- Pure-Init Lean 4 specifications for Ring-0 GPR kernels\n"
+        "def q16_add_sat (a b : Int32) : Int32 :=\n"
+        "  let s : Int64 := a.toInt64 + b.toInt64\n"
+        "  if s > 0x7FFFFFFF then 0x7FFFFFFF\n"
+        "  else if s < -0x80000000 then -0x80000000\n"
+        "  else s.toInt32\n"
+        "\n"
+        "def q16_sub_sat (a b : Int32) : Int32 :=\n"
+        "  let s : Int64 := a.toInt64 - b.toInt64\n"
+        "  if s > 0x7FFFFFFF then 0x7FFFFFFF\n"
+        "  else if s < -0x80000000 then -0x80000000\n"
+        "  else s.toInt32\n"
+        "\n"
+        "def ct_min_i64 (a b : Int64) : Int64 :=\n"
+        "  if a < b then a else b\n"
+        "\n"
+        "def ct_max_u64 (a b : UInt64) : UInt64 :=\n"
+        "  if a > b then a else b\n"
+        "\n"
+        "def ct_abs_sat_i32 (x : Int32) : Int32 :=\n"
+        "  if x < 0 then\n"
+        "    if x == -0x80000000 then 0x7FFFFFFF else -x\n"
+        "  else x\n"
+        "\n"
+        "def add_carry_u64 (a b cin : UInt64) : UInt64 :=\n"
+        "  let s1 := a + b\n"
+        "  let c1 := if s1 < a then (1 : UInt64) else 0\n"
+        "  let s2 := s1 + cin\n"
+        "  let c2 := if s2 < s1 then (1 : UInt64) else 0\n"
+        "  c1 ||| c2\n"
+        "\n"
+        "def div_safe_u64 (a b : UInt64) : UInt64 :=\n"
+        "  a / b\n"
+        "\n"
+        "def popcount_loop_u8 (x : UInt64) : UInt64 :=\n"
+        "  let b0 := (x >>> 0) &&& 1\n"
+        "  let b1 := (x >>> 1) &&& 1\n"
+        "  let b2 := (x >>> 2) &&& 1\n"
+        "  let b3 := (x >>> 3) &&& 1\n"
+        "  let b4 := (x >>> 4) &&& 1\n"
+        "  let b5 := (x >>> 5) &&& 1\n"
+        "  let b6 := (x >>> 6) &&& 1\n"
+        "  let b7 := (x >>> 7) &&& 1\n"
+        "  b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7\n";
+
+    must_write(rdir, "kernels.c", c_src);
+    must_write(rdir, "specs.lean", lean_src);
+    char *c_path = aud_path_join(rdir, "kernels.c");
+    char *l_path = aud_path_join(rdir, "specs.lean");
+
+    /* 1. Positive proofs (UNSAT / EQUIVALENT) at -O2 */
+    static const char *const OK_FNS[] = {
+        "q16_add_sat", "q16_sub_sat", "ct_min_i64", "ct_max_u64",
+        "ct_abs_sat_i32", "add_carry_u64", "popcount_loop_u8", NULL
+    };
+    for (size_t i = 0; OK_FNS[i]; i++) {
+        AudRefineOpts opts = {
+            .c_path = c_path,
+            .fn_name = OK_FNS[i],
+            .spec_path = l_path,
+            .spec_fn = OK_FNS[i],
+            .opt_level = "O2",
+            .timeout_ms = 10000u,
+            .unroll_bound = 16u
+        };
+        AudJson *res = aud_refine_run(&opts);
+        if (!res || !aud_jobj_bool(res, "ok", false) ||
+            strcmp(aud_jobj_str(res, "status", ""), "EQUIVALENT") != 0) {
+            fprintf(stderr, "REFINE FAIL for %s: status=%s err=%s\n",
+                    OK_FNS[i],
+                    res ? aud_jobj_str(res, "status", "?") : "null",
+                    res ? aud_jobj_str(res, "error", "?") : "null");
+            assert(0);
+        }
+        aud_jfree(res);
+    }
+
+    /* 2. Positive proof at -O1 with --pre precondition */
+    AudStrVec pres;
+    aud_sv_init(&pres);
+    aud_sv_push(&pres, "b != 0");
+    AudRefineOpts div_opts = {
+        .c_path = c_path,
+        .fn_name = "div_safe_u64",
+        .spec_path = l_path,
+        .spec_fn = "div_safe_u64",
+        .opt_level = "O1",
+        .preconditions = &pres,
+        .timeout_ms = 10000u
+    };
+    AudJson *r_div = aud_refine_run(&div_opts);
+    assert(r_div && aud_jobj_bool(r_div, "ok", false) &&
+           strcmp(aud_jobj_str(r_div, "status", ""), "EQUIVALENT") == 0);
+    aud_jfree(r_div);
+    aud_sv_free(&pres);
+
+    /* 3. Negative proof (SAT / MISMATCH with concrete counterexample) */
+    AudRefineOpts bad_opts = {
+        .c_path = c_path,
+        .fn_name = "q16_add_sat_buggy",
+        .spec_path = l_path,
+        .spec_fn = "q16_add_sat",
+        .opt_level = "O2",
+        .timeout_ms = 10000u
+    };
+    AudJson *r_bad = aud_refine_run(&bad_opts);
+    assert(r_bad && !aud_jobj_bool(r_bad, "ok", true));
+    assert(strcmp(aud_jobj_str(r_bad, "status", ""), "MISMATCH") == 0);
+    AudJson *ce = aud_jobj_get(r_bad, "counterexample");
+    assert(ce && ce->kind == AUD_JSON_OBJ);
+    assert(aud_jobj_get(ce, "inputs") && aud_jobj_get(ce, "c_ret") && aud_jobj_get(ce, "spec_ret"));
+    assert(strcmp(aud_jobj_str(ce, "c_ret", ""), aud_jobj_str(ce, "spec_ret", "")) != 0);
+    aud_jfree(r_bad);
+
+    /* 4. CLI end-to-end: positive --strict --json (rc=0) & negative --strict (rc=1 + WITNESS) */
+    AudStr out, err;
+    int rc = -1;
+    const char *cli_ok[] = {
+        "./build/auditor", "refine", c_path, "--fn", "q16_add_sat",
+        "--spec", l_path, "--opt", "O2", "--strict", "--json", NULL
+    };
+    assert(aud_exec(cli_ok, NULL, &out, &err, &rc) && rc == 0);
+    AudJson *cj = aud_json_parse(out.data);
+    assert(cj && aud_jobj_bool(cj, "ok", false) &&
+           strcmp(aud_jobj_str(cj, "status", ""), "EQUIVALENT") == 0);
+    aud_jfree(cj);
+    aud_sb_free(&out); aud_sb_free(&err);
+
+    const char *cli_bad[] = {
+        "./build/auditor", "refine", c_path, "--fn", "q16_add_sat_buggy",
+        "--spec", l_path, "--spec-fn", "q16_add_sat", "--strict", NULL
+    };
+    assert(aud_exec(cli_bad, NULL, &out, &err, &rc) && rc == 1);
+    assert(strstr(out.data, "MISMATCH") != NULL && strstr(out.data, "[WITNESS]") != NULL);
+    aud_sb_free(&out); aud_sb_free(&err);
+
+    free(l_path);
+    free(c_path);
+    free(rdir);
+    printf("  [PASS] refine\n");
+}
+
 int main(void) {
     char tmpl[] = "/tmp/aud_test_XXXXXX";
     char *tmp = mkdtemp(tmpl);
@@ -1280,6 +1485,7 @@ int main(void) {
     test_gpu(tmp);
     test_wasm(tmp);
     test_lean(tmp);
+    test_refine(tmp);
     test_mdl(tmp);
     test_mdl_history(tmp);
     test_phase_transition();
@@ -1288,6 +1494,6 @@ int main(void) {
     test_cli(tmp);
 
     rm_rf(tmp);
-    printf("AUDITOR_C17_TESTS_PASS (13/13)\n");
+    printf("AUDITOR_C17_TESTS_PASS (14/14)\n");
     return 0;
 }
