@@ -1327,6 +1327,22 @@ static void test_refine(const char *tmp) {
         "    if (s > 0x7FFFFFFELL) return 0x7FFFFFFE;\n"
         "    if (s < -0x80000000LL) return (int32_t)(-0x80000000LL);\n"
         "    return (int32_t)s;\n"
+        "}\n"
+        "\n"
+        "uint64_t abs_u64_postfix(int32_t x) {\n"
+        "    return (uint64_t)(x < 0 ? (0U - (uint32_t)x) : (uint32_t)x);\n"
+        "}\n"
+        "\n"
+        "uint64_t mul_u64_hi(uint64_t a, uint64_t b) {\n"
+        "    __extension__ typedef unsigned __int128 u128_t;\n"
+        "    return (uint64_t)(((u128_t)a * (u128_t)b) >> 64U);\n"
+        "}\n"
+        "\n"
+        "uint32_t cfmm_check_inv(uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1) {\n"
+        "    __extension__ typedef unsigned __int128 u128_t;\n"
+        "    u128_t k0 = (u128_t)x0 * (u128_t)y0;\n"
+        "    u128_t k1 = (u128_t)x1 * (u128_t)y1;\n"
+        "    return (k1 >= k0) ? 1U : 0U;\n"
         "}\n";
 
     const char *lean_src =
@@ -1373,7 +1389,18 @@ static void test_refine(const char *tmp) {
         "  let b5 := (x >>> 5) &&& 1\n"
         "  let b6 := (x >>> 6) &&& 1\n"
         "  let b7 := (x >>> 7) &&& 1\n"
-        "  b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7\n";
+        "  b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7\n"
+        "\n"
+        "def abs_u64_postfix (x : Int32) : UInt64 :=\n"
+        "  (if x < 0 then 0 - x.toUInt32 else x.toUInt32).toUInt64\n"
+        "\n"
+        "def mul_u64_hi (a b : UInt64) : UInt64 :=\n"
+        "  ((BitVec.ofNat 128 a.toNat * BitVec.ofNat 128 b.toNat) >>> 64).toNat.toUInt64\n"
+        "\n"
+        "def cfmm_check_inv (x0 y0 x1 y1 : UInt64) : UInt32 :=\n"
+        "  let k0 : BitVec 128 := BitVec.ofNat 128 x0.toNat * BitVec.ofNat 128 y0.toNat\n"
+        "  let k1 : BitVec 128 := BitVec.ofNat 128 x1.toNat * BitVec.ofNat 128 y1.toNat\n"
+        "  if k1 >= k0 then 1 else 0\n";
 
     must_write(rdir, "kernels.c", c_src);
     must_write(rdir, "specs.lean", lean_src);
@@ -1383,7 +1410,8 @@ static void test_refine(const char *tmp) {
     /* 1. Positive proofs (UNSAT / EQUIVALENT) at -O2 */
     static const char *const OK_FNS[] = {
         "q16_add_sat", "q16_sub_sat", "ct_min_i64", "ct_max_u64",
-        "ct_abs_sat_i32", "add_carry_u64", "popcount_loop_u8", NULL
+        "ct_abs_sat_i32", "add_carry_u64", "popcount_loop_u8",
+        "abs_u64_postfix", "mul_u64_hi", "cfmm_check_inv", NULL
     };
     for (size_t i = 0; OK_FNS[i]; i++) {
         AudRefineOpts opts = {

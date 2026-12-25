@@ -1686,6 +1686,7 @@ typedef enum {
     LT_LAND,      /* && */
     LT_LOR,       /* || */
     LT_LNOT,      /* ! */
+    LT_DOT,       /* . (postfix method access after `)`) */
     LT_NL         /* newline (statement separator for `let`) */
 } LeanTokKind;
 
@@ -1779,6 +1780,7 @@ static LeanTok *lean_lex(const char *src, size_t *out_len) {
         if (ch == '%') { push_tok(&arr, &len, &cap, LT_PCT, p++, 1, nl); continue; }
         if (ch == '~') { push_tok(&arr, &len, &cap, LT_BNOT, p++, 1, nl); continue; }
         if (ch == '!') { push_tok(&arr, &len, &cap, LT_LNOT, p++, 1, nl); continue; }
+        if (ch == '.') { push_tok(&arr, &len, &cap, LT_DOT, p++, 1, nl); continue; }
 
         if (isdigit((unsigned char)ch)) {
             const char *st = p;
@@ -1939,6 +1941,17 @@ static bool le_unify_pair(LeanParser *lp, LExpr *a, LExpr *b) {
 static bool apply_lean_conv(LeanParser *lp, LExpr *e, const char *method) {
     unsigned dst_w = 0u;
     bool dst_s = false, dst_b = false;
+    if (strcmp(method, "toNat") == 0) {
+        if (e->is_lit) {
+            return le_coerce(lp, e, 64u, false, false);
+        }
+        if (e->is_bool) {
+            return le_coerce(lp, e, 1u, false, false);
+        }
+        e->is_signed = false;
+        e->is_bool = false;
+        return true;
+    }
     if (strcmp(method, "toUInt64") == 0) { dst_w = 64u; dst_s = false; }
     else if (strcmp(method, "toInt64") == 0) { dst_w = 64u; dst_s = true; }
     else if (strcmp(method, "toUInt32") == 0) { dst_w = 32u; dst_s = false; }
@@ -1950,6 +1963,37 @@ static bool apply_lean_conv(LeanParser *lp, LExpr *e, const char *method) {
     else if (strcmp(method, "toBool") == 0) { dst_w = 1u; dst_b = true; }
     else return false;
     return le_coerce(lp, e, dst_w, dst_s, dst_b);
+}
+
+static bool apply_lean_postfix_chain(LeanParser *lp, LExpr *cur, const char *chain) {
+    const char *mp = chain;
+    while (mp && *mp) {
+        const char *nd = strchr(mp, '.');
+        char *meth = nd ? aud_xstrndup(mp, (size_t)(nd - mp)) : aud_xstrdup(mp);
+        bool ok = apply_lean_conv(lp, cur, meth);
+        free(meth);
+        if (!ok) {
+            if (!lp->err) lp->err = aud_fmt("unsupported Lean method in `%s`", chain);
+            return false;
+        }
+        if (!nd) break;
+        mp = nd + 1;
+    }
+    return true;
+}
+
+static bool consume_lean_postfixes(LeanParser *lp, LExpr *cur) {
+    while (lp_peek(lp)->kind == LT_DOT) {
+        lp_next(lp);
+        const LeanTok *mt = lp_peek(lp);
+        if (mt->kind != LT_IDENT || !mt->text[0]) {
+            if (!lp->err) lp->err = aud_xstrdup("expected method name after `.` in Lean spec");
+            return false;
+        }
+        lp_next(lp);
+        if (!apply_lean_postfix_chain(lp, cur, mt->text)) return false;
+    }
+    return true;
 }
 
 static bool parse_lean_expr(LeanParser *lp, AudMap *env, unsigned hint_bits, bool hint_signed,
@@ -1980,6 +2024,7 @@ static bool parse_lean_primary(LeanParser *lp, AudMap *env, unsigned hint_bits, 
         }
         lp_next(lp);
         *out = inner;
+        if (!consume_lean_postfixes(lp, out)) { le_free(out); return false; }
         return true;
     }
 
@@ -2021,6 +2066,34 @@ static bool parse_lean_primary(LeanParser *lp, AudMap *env, unsigned hint_bits, 
             if (!parse_lean_primary(lp, env, 1u, false, true, &a)) return false;
             if (!le_coerce(lp, &a, 1u, false, true)) { le_free(&a); return false; }
             *out = a;
+            return true;
+        }
+        if (strcmp(t->text, "BitVec.ofNat") == 0 || strcmp(t->text, "BitVec.ofInt") == 0 ||
+            strcmp(t->text, "BitVec.zeroExtend") == 0 || strcmp(t->text, "BitVec.signExtend") == 0) {
+            bool is_signed = (strcmp(t->text, "BitVec.ofInt") == 0 ||
+                              strcmp(t->text, "BitVec.signExtend") == 0);
+            lp_next(lp);
+            const LeanTok *wt = lp_peek(lp);
+            if (wt->kind != LT_NUM) {
+                if (!lp->err) lp->err = aud_xstrdup("expected bit-width literal after BitVec conversion");
+                return false;
+            }
+            unsigned long w = strtoul(wt->text, NULL, 10);
+            if (w == 0ul || w > 256ul) {
+                if (!lp->err) lp->err = aud_fmt("BitVec width out of range [1, 256]: `%s`", wt->text);
+                return false;
+            }
+            lp_next(lp);
+            LExpr a = {0};
+            if (!parse_lean_primary(lp, env, (unsigned)w, is_signed, false, &a)) return false;
+            if (a.is_lit) {
+                if (!le_coerce(lp, &a, (unsigned)w, is_signed, false)) { le_free(&a); return false; }
+            } else {
+                a.is_signed = is_signed;
+                if (!le_coerce(lp, &a, (unsigned)w, is_signed, false)) { le_free(&a); return false; }
+            }
+            *out = a;
+            if (!consume_lean_postfixes(lp, out)) { le_free(out); return false; }
             return true;
         }
         if (strcmp(t->text, "Int64.ofInt32") == 0 || strcmp(t->text, "Int32.toInt64") == 0 ||
@@ -2065,21 +2138,12 @@ static bool parse_lean_primary(LeanParser *lp, AudMap *env, unsigned hint_bits, 
             free(base);
             if (brv) {
                 LExpr cur = le_make(brv->ast, brv->bits, brv->is_signed, brv->is_bool);
-                const char *mp = dot + 1;
-                while (*mp) {
-                    const char *nd = strchr(mp, '.');
-                    char *meth = nd ? aud_xstrndup(mp, (size_t)(nd - mp)) : aud_xstrdup(mp);
-                    bool ok = apply_lean_conv(lp, &cur, meth);
-                    free(meth);
-                    if (!ok) {
-                        le_free(&cur);
-                        if (!lp->err) lp->err = aud_fmt("unsupported Lean method in `%s`", t->text);
-                        return false;
-                    }
-                    if (!nd) break;
-                    mp = nd + 1;
+                if (!apply_lean_postfix_chain(lp, &cur, dot + 1)) {
+                    le_free(&cur);
+                    return false;
                 }
                 *out = cur;
+                if (!consume_lean_postfixes(lp, out)) { le_free(out); return false; }
                 return true;
             }
         }
