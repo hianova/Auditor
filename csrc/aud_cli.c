@@ -39,6 +39,7 @@ static void print_usage(void) {
            "  bug      Compile C/C++ into temp LLVM SSA (-O1) and hunt NULL/OOB/Div0/Shift/UAF/Leaks + `--check-nsw`\n"
            "  ct       Compile C into temp LLVM SSA (-O2/-O3) and audit constant-time, Spectre-v1 & SECRET_MODULAR_NSW\n"
            "  wasm     Pure-C17 WebAssembly binary & bytecode verifier (`--ring0`, `--max-bytes`, `--max-pages`, `--no-path-leaks`)\n"
+           "  lean     Lean 4 hygiene & pure-Init verifier (`--pure-init`, `--no-olean`, `--forbid <csv>`, `--deny-pattern <pat>`)\n"
            "  gpu      Pure-static GPU compute shader WarpDRF & 32-bank conflict audit (.metal / .wgsl / .cu)\n"
            "  asm      Disassemble & audit .o objects (Pure-GPR, zero-undef, max-stack, dups, `--ring0-gate`, `--check-cross-tu`)\n"
            "  mdl      Structural a-MDL cross/intra-repo clone (`--intra`), ecosystem compression, `--group` & `--history` audit\n"
@@ -1056,6 +1057,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "bug") == 0) return cmd_bug(argc, argv);
     if (strcmp(cmd, "ct") == 0) return cmd_ct(argc, argv);
     if (strcmp(cmd, "wasm") == 0) return cmd_wasm(argc, argv);
+    if (strcmp(cmd, "lean") == 0) return aud_cmd_lean(argc, argv);
     if (strcmp(cmd, "gpu") == 0) return cmd_gpu(argc, argv);
     if (strcmp(cmd, "asm") == 0) return cmd_asm(argc, argv);
     if (strcmp(cmd, "mdl") == 0) return cmd_mdl(argc, argv);

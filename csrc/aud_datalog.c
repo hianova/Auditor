@@ -174,10 +174,30 @@ char *aud_strip_lean_comments(const char *text) {
             depth--; aud_sb_puts(&sb, "  "); i += 2;
         } else if (depth > 0) {
             aud_sb_putc(&sb, c == '\n' ? '\n' : ' '); i++;
+        } else if (c == '\'') {
+            bool prev_ident = (i > 0) &&
+                (isalnum((unsigned char)text[i - 1]) || text[i - 1] == '_' || text[i - 1] == '\'');
+            if (!prev_ident && i + 2 < n && text[i + 1] != '\\' && text[i + 1] != '\'' &&
+                text[i + 1] != '\n' && text[i + 2] == '\'') {
+                aud_sb_puts(&sb, "   ");
+                i += 3;
+            } else if (!prev_ident && i + 3 < n && text[i + 1] == '\\' &&
+                       text[i + 2] != '\n' && text[i + 3] == '\'') {
+                aud_sb_puts(&sb, "    ");
+                i += 4;
+            } else {
+                aud_sb_putc(&sb, c);
+                i++;
+            }
         } else if (c == '"') {
             aud_sb_putc(&sb, '"'); i++;
             while (i < n) {
-                if (text[i] == '\\' && i + 1 < n) { aud_sb_puts(&sb, "  "); i += 2; continue; }
+                if (text[i] == '\\' && i + 1 < n) {
+                    aud_sb_putc(&sb, ' ');
+                    aud_sb_putc(&sb, text[i + 1] == '\n' ? '\n' : ' ');
+                    i += 2;
+                    continue;
+                }
                 if (text[i] == '"') { aud_sb_putc(&sb, '"'); i++; break; }
                 aud_sb_putc(&sb, text[i] == '\n' ? '\n' : ' '); i++;
             }

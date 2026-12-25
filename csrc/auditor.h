@@ -541,4 +541,19 @@ char *aud_mcp_handle_line(const char *line);
 int aud_cmd_mcp(int argc, char **argv);
 #endif
 
+/* ---- Lean 4 Pure-Init & Hygiene Auditor (aud_lean.c) ---- */
+typedef struct {
+    bool pure_init;
+    bool no_olean;
+    const AudStrVec *forbid;
+    const AudStrVec *deny_patterns;
+} AudLeanOpts;
+
+AudJson *aud_lean_audit_buf(const char *raw_src, const char *display_path,
+                            bool olean_found, const AudLeanOpts *opts);
+#ifndef AUD_WASM_FREESTANDING
+AudJson *aud_lean_run(const AudStrVec *paths, const AudLeanOpts *opts);
+int aud_cmd_lean(int argc, char **argv);
+#endif
+
 #endif /* AUDITOR_H */

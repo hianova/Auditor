@@ -1103,6 +1103,170 @@ static void test_mcp(void) {
     printf("  [PASS] mcp\n");
 }
 
+static void test_lean(const char *tmp) {
+    /* 1. Clean pure-Init file with forbidden tokens inside nested block comments, line comments, strings, and ident substrings */
+    const char *clean_src =
+        "/- Outer comment mentioning import sorry axiom native_decide set_option\n"
+        "   /- Nested comment with import sorry axiom -/\n"
+        "   Still inside outer comment: set_option native_decide\n"
+        "-/\n"
+        "-- Line comment: import Foo sorry axiom native_decide set_option\n"
+        "namespace CleanDemo\n"
+        "def quoteChar : Char := '\"'\n"
+        "def dashChar : Char := '-'\n"
+        "def slashChar : Char := '/'\n"
+        "def note : String := \"import sorry axiom native_decide set_option\"\n"
+        "def no_sorry : Nat := 0\n"
+        "def axiom_free : Nat := 1\n"
+        "def my_set_option : Nat := 2\n"
+        "def not_native_decide : Nat := 3\n"
+        "def escapedLine : String := \"hello\\\nworld\"\n"
+        "theorem zero_sorry : no_sorry = 0 := rfl\n"
+        "lemma ok_lemma : axiom_free = 1 := rfl\n"
+        "end CleanDemo\n";
+    AudLeanOpts strict_opts = { .pure_init = true, .no_olean = true, .forbid = NULL, .deny_patterns = NULL };
+    AudJson *r_clean = aud_lean_audit_buf(clean_src, "Clean.lean", false, &strict_opts);
+    assert(r_clean && aud_jobj_bool(r_clean, "ok", false));
+    assert(aud_jobj_int(r_clean, "violation_count", -1) == 0);
+    assert(aud_jobj_int(r_clean, "theorem_count", -1) == 2);
+    aud_jfree(r_clean);
+
+    /* 2. Real violations in code: import, sorry, axiom, native_decide, set_option */
+    const char *bad_src =
+        "import Init.Data.Nat\n"
+        "set_option maxHeartbeats 0\n"
+        "axiom bad_ax : False\n"
+        "theorem t1 : True := by sorry\n"
+        "theorem t2 : 1 = 1 := by native_decide\n";
+    AudJson *r_bad = aud_lean_audit_buf(bad_src, "Bad.lean", false, &strict_opts);
+    assert(r_bad && !aud_jobj_bool(r_bad, "ok", true));
+    assert(aud_jobj_int(r_bad, "violation_count", -1) == 5);
+    AudJson *fnds = aud_jobj_get(r_bad, "findings");
+    assert(json_arr_has_str_field(fnds, "rule", "import"));
+    assert(json_arr_has_str_field(fnds, "rule", "set_option"));
+    assert(json_arr_has_str_field(fnds, "rule", "axiom"));
+    assert(json_arr_has_str_field(fnds, "rule", "sorry"));
+    assert(json_arr_has_str_field(fnds, "rule", "native_decide"));
+    aud_jfree(r_bad);
+
+    /* 3. Without --pure-init, import is allowed (other forbidden tokens still caught) */
+    const char *imp_only = "import Std\ntheorem ok : True := trivial\n";
+    AudLeanOpts non_pure = { .pure_init = false, .no_olean = false, .forbid = NULL, .deny_patterns = NULL };
+    AudJson *r_imp_ok = aud_lean_audit_buf(imp_only, "Imp.lean", false, &non_pure);
+    assert(r_imp_ok && aud_jobj_bool(r_imp_ok, "ok", false));
+    aud_jfree(r_imp_ok);
+    AudJson *r_imp_fail = aud_lean_audit_buf(imp_only, "Imp.lean", false, &strict_opts);
+    assert(r_imp_fail && !aud_jobj_bool(r_imp_fail, "ok", true));
+    aud_jfree(r_imp_fail);
+
+    /* 4. Comment lexer edge cases: `--` inside block comment must still close at `-/`;
+          `/-` inside `--` line comment must NOT open a block comment. */
+    const char *edge1 = "/- comment -- -/\ntheorem bad : True := by sorry\n";
+    AudJson *r_e1 = aud_lean_audit_buf(edge1, "Edge1.lean", false, &strict_opts);
+    assert(r_e1 && !aud_jobj_bool(r_e1, "ok", true));
+    assert(aud_jobj_int(aud_jobj_get(r_e1, "findings")->u.arr.items[0], "line", 0) == 2);
+    aud_jfree(r_e1);
+
+    const char *edge2 = "-- line comment with /-\ntheorem bad : True := by sorry\n";
+    AudJson *r_e2 = aud_lean_audit_buf(edge2, "Edge2.lean", false, &strict_opts);
+    assert(r_e2 && !aud_jobj_bool(r_e2, "ok", true));
+    assert(aud_jobj_int(aud_jobj_get(r_e2, "findings")->u.arr.items[0], "line", 0) == 2);
+    aud_jfree(r_e2);
+
+    /* 5. Escaped newline inside string literal preserves exact line number */
+    const char *edge3 = "def s : String := \"a\\\nb\"\ntheorem bad : True := by sorry\n";
+    AudJson *r_e3 = aud_lean_audit_buf(edge3, "Edge3.lean", false, &strict_opts);
+    assert(r_e3 && !aud_jobj_bool(r_e3, "ok", true));
+    assert(aud_jobj_int(aud_jobj_get(r_e3, "findings")->u.arr.items[0], "line", 0) == 3);
+    aud_jfree(r_e3);
+
+    /* 6. Unclosed block comment is flagged */
+    const char *edge4 = "/- unclosed\ntheorem ok : True := trivial\n";
+    AudJson *r_e4 = aud_lean_audit_buf(edge4, "Edge4.lean", false, &strict_opts);
+    assert(r_e4 && !aud_jobj_bool(r_e4, "ok", true));
+    assert(json_arr_has_str_field(aud_jobj_get(r_e4, "findings"), "rule", "unclosed_comment"));
+    aud_jfree(r_e4);
+
+    /* 7. Sibling .olean detection via --no-olean */
+    char *ldir = aud_path_join(tmp, "lean_suite");
+    must_write(ldir, "Clean.lean", clean_src);
+    char *clean_path = aud_path_join(ldir, "Clean.lean");
+    AudStrVec lpaths; aud_sv_init(&lpaths); aud_sv_push(&lpaths, clean_path);
+    AudJson *r_no_ol = aud_lean_run(&lpaths, &strict_opts);
+    assert(r_no_ol && aud_jobj_bool(r_no_ol, "ok", false));
+    aud_jfree(r_no_ol);
+
+    must_write(ldir, "Clean.olean", "dummy-olean");
+    AudJson *r_has_ol = aud_lean_run(&lpaths, &strict_opts);
+    assert(r_has_ol && !aud_jobj_bool(r_has_ol, "ok", true));
+    AudJson *ol_file = aud_jobj_get(r_has_ol, "files")->u.arr.items[0];
+    assert(aud_jobj_bool(ol_file, "olean_found", false));
+    assert(json_arr_has_str_field(aud_jobj_get(ol_file, "findings"), "rule", "olean"));
+    aud_jfree(r_has_ol);
+
+    /* 8. --forbid substring scan checks FULL file (including comments & strings) + --deny-pattern regex */
+    const char *hyg_src =
+        "-- path: /fake/local/home/demo\n"
+        "def tag : String := \"TOKEN_BETA\"\n"
+        "def val : Nat := 42\n";
+    AudStrVec forbid, deny;
+    aud_sv_init(&forbid);
+    aud_sv_init(&deny);
+    aud_sv_push(&forbid, "/fake/local/home");
+    aud_sv_push(&forbid, "TOKEN_BETA");
+    aud_sv_push(&deny, "TOKEN_[A-Z]+");
+    AudLeanOpts hyg_opts = { .pure_init = true, .no_olean = false, .forbid = &forbid, .deny_patterns = &deny };
+    AudJson *r_hyg = aud_lean_audit_buf(hyg_src, "Hyg.lean", false, &hyg_opts);
+    assert(r_hyg && !aud_jobj_bool(r_hyg, "ok", true));
+    assert(aud_jobj_int(r_hyg, "violation_count", -1) == 3);
+    assert(json_arr_has_str_field(aud_jobj_get(r_hyg, "findings"), "rule", "forbid"));
+    assert(json_arr_has_str_field(aud_jobj_get(r_hyg, "findings"), "rule", "deny_pattern"));
+    aud_jfree(r_hyg);
+    aud_sv_free(&forbid);
+    aud_sv_free(&deny);
+
+    /* 9. CLI end-to-end tests: clean pass, --no-olean fail, --forbid csv fail, --json output, directory scan */
+    must_write(ldir, "sub/OkOnly.lean", "theorem ok_only : True := trivial\n");
+    char *sub_dir = aud_path_join(ldir, "sub");
+    char *ok_only = aud_path_join(ldir, "sub/OkOnly.lean");
+    must_write(ldir, "HygieneBad.lean", "-- secret: ALPHA_BAN\ndef x := 1\n");
+    char *hyg_bad = aud_path_join(ldir, "HygieneBad.lean");
+
+    AudStr out, err;
+    int rc = -1;
+    const char *cli_ok[] = {"./build/auditor", "lean", sub_dir, "--pure-init", "--no-olean", "--strict", "--json", NULL};
+    assert(aud_exec(cli_ok, NULL, &out, &err, &rc) && rc == 0);
+    AudJson *cli_j = aud_json_parse(out.data);
+    assert(cli_j && aud_jobj_bool(cli_j, "ok", false) && aud_jobj_int(cli_j, "files_audited", 0) == 1);
+    aud_jfree(cli_j);
+    aud_sb_free(&out); aud_sb_free(&err);
+
+    const char *cli_ol[] = {"./build/auditor", "lean", clean_path, "--pure-init", "--no-olean", "--strict", NULL};
+    assert(aud_exec(cli_ol, NULL, &out, &err, &rc) && rc == 1);
+    aud_sb_free(&out); aud_sb_free(&err);
+
+    const char *cli_fb[] = {"./build/auditor", "lean", hyg_bad, "--forbid", " UNUSED_PAT , ALPHA_BAN ", "--strict", NULL};
+    assert(aud_exec(cli_fb, NULL, &out, &err, &rc) && rc == 1);
+    aud_sb_free(&out); aud_sb_free(&err);
+
+    const char *cli_fb_ok[] = {"./build/auditor", "lean", ok_only, "--forbid", "UNUSED_PAT,ALPHA_BAN", "--strict", NULL};
+    assert(aud_exec(cli_fb_ok, NULL, &out, &err, &rc) && rc == 0);
+    aud_sb_free(&out); aud_sb_free(&err);
+
+    const char *cli_help[] = {"./build/auditor", "lean", "--help", NULL};
+    assert(aud_exec(cli_help, NULL, &out, &err, &rc) && rc == 0);
+    aud_sb_free(&out); aud_sb_free(&err);
+
+    free(hyg_bad);
+    free(ok_only);
+    free(sub_dir);
+    aud_sv_free(&lpaths);
+    free(clean_path);
+    free(ldir);
+
+    printf("  [PASS] lean\n");
+}
+
 int main(void) {
     char tmpl[] = "/tmp/aud_test_XXXXXX";
     char *tmp = mkdtemp(tmpl);
@@ -1115,6 +1279,7 @@ int main(void) {
     test_bug(tmp);
     test_gpu(tmp);
     test_wasm(tmp);
+    test_lean(tmp);
     test_mdl(tmp);
     test_mdl_history(tmp);
     test_phase_transition();
@@ -1123,6 +1288,6 @@ int main(void) {
     test_cli(tmp);
 
     rm_rf(tmp);
-    printf("AUDITOR_C17_TESTS_PASS (12/12)\n");
+    printf("AUDITOR_C17_TESTS_PASS (13/13)\n");
     return 0;
 }
